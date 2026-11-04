@@ -5,6 +5,7 @@ import { logAudit } from "@/lib/audit";
 import { fetchSellados } from "@/lib/sellados";
 import { fetchCerradasManual, ERROR_CERRADA_POR_CARTERA } from "@/lib/cerradasManual";
 import { LIKE_PAGO_SIN_APLICAR } from "@/lib/pagoSinAplicar";
+import { fetchUltimaCarga, esDelDiaDeLaCarga } from "@/lib/repartidoElDiaDeLaCarga";
 
 // Cuánto le queda a un pago por repartir. La plata de un pago vive en TRES sitios,
 // y la cuenta tiene que mirar los tres — es la misma que hace el chequeo de cuadre
@@ -30,6 +31,10 @@ import { LIKE_PAGO_SIN_APLICAR } from "@/lib/pagoSinAplicar";
 // pagos que se repartieron bajo una cartera anterior (sin esa exclusión, el 5 de
 // agosto se habrían sellado 550 pagos en vez de 0). El hueco está en la cuenta de la
 // plata, no en el sello.
+//
+// ⚠️ SALVO lo repartido el mismo día en que se archivó la última cartera: es el pago
+// de hoy atrapado por la hora de "Cargar Cartera", no plata de una cartera anterior
+// (ver lib/repartidoElDiaDeLaCarga.ts). `multi-inscripcion` usa el mismo helper.
 const TOLERANCIA = 0.01;
 
 async function restantePorPago(
@@ -37,6 +42,8 @@ async function restantePorPago(
   matchingKeys: string[],
 ): Promise<{ restante: Map<string, number>; error: string | null }> {
   const restante = new Map<string, number>();
+  const { carga, error: cargaError } = await fetchUltimaCarga(supabase);
+  if (cargaError) return { restante, error: cargaError };
   // Por lotes y con `.in()`, por el mismo motivo que en lib/sellados.ts: una lista
   // larga puede volver cortada sin error, y aquí eso se traduce en ofrecer plata
   // que ya está repartida.
@@ -57,10 +64,11 @@ async function restantePorPago(
     // cortado se lee como "tiene plata libre" — justo al revés de lo que protege.
     const { data: archivadas, error: archError } = await supabase
       .from("pago_asociaciones_archivo")
-      .select("matching_key, monto")
+      .select("matching_key, monto, carga_id, created_at")
       .in("matching_key", lote);
     if (archError) return { restante, error: archError.message };
     for (const a of archivadas ?? []) {
+      if (esDelDiaDeLaCarga(a, carga)) continue;
       restante.set(a.matching_key as string, (restante.get(a.matching_key as string) ?? 0) + Number(a.monto));
     }
 

@@ -3,6 +3,7 @@ import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { LIKE_PAGO_SIN_APLICAR } from "@/lib/pagoSinAplicar";
 import { fetchCerradasManual } from "@/lib/cerradasManual";
+import { fetchUltimaCarga, esDelDiaDeLaCarga } from "@/lib/repartidoElDiaDeLaCarga";
 
 // ¿A qué documentos se les ofrece el panel de asociar?
 //
@@ -63,7 +64,7 @@ export async function GET(req: NextRequest) {
 
   const supabase = createAdminClient();
 
-  // Las seis lecturas son independientes, así que van en paralelo: secuenciales son
+  // Las lecturas son independientes, así que van en paralelo: secuenciales son
   // ~7 s y en paralelo ~3,5 s (medido). No es cosmético — esta ruta corre al montar
   // la vista y hasta que responde el botón "Asociar" no existe en ninguna fila.
   //
@@ -79,6 +80,7 @@ export async function GET(req: NextRequest) {
     saldosRes,
     selladosRes,
     pagosRes,
+    ultimaCargaRes,
   ] = await Promise.all([
     fetchCerradasManual(supabase),
 
@@ -106,11 +108,12 @@ export async function GET(req: NextRequest) {
         .range(desde, hasta)),
 
     // Lo repartido bajo una cartera anterior cuenta igual: esa plata ya pagó una
-    // cuota (invariante 1.1).
-    recorrer<{ matching_key: string; monto: number }>((desde, hasta) =>
+    // cuota (invariante 1.1) — salvo lo del día de la última carga, que se salta
+    // abajo con el MISMO helper que GET /asociar.
+    recorrer<{ matching_key: string; monto: number; carga_id: string | null; created_at: string | null }>((desde, hasta) =>
       supabase
         .from("pago_asociaciones_archivo")
-        .select("matching_key, monto")
+        .select("matching_key, monto, carga_id, created_at")
         .order("id", { ascending: true })
         .range(desde, hasta)),
 
@@ -151,10 +154,13 @@ export async function GET(req: NextRequest) {
         .select("matching_key, identification, payment_amount")
         .order("id", { ascending: true })
         .range(desde, hasta)),
+
+    fetchUltimaCarga(supabase),
   ]);
 
   const fallo = cerradasRes.error || cuotasRes.error || asociacionesRes.error
-    || archivadasRes.error || saldosRes.error || selladosRes.error || pagosRes.error;
+    || archivadasRes.error || saldosRes.error || selladosRes.error || pagosRes.error
+    || ultimaCargaRes.error;
   if (fallo) return NextResponse.json({ error: fallo }, { status: 500 });
 
   // Una cuota cerrada a mano no cuenta como abierta (2026-10-02). El cierre vive en
@@ -173,7 +179,10 @@ export async function GET(req: NextRequest) {
   const comprometido = new Map<string, number>();
   const sumar = (k: string, v: number) => comprometido.set(k, (comprometido.get(k) ?? 0) + Number(v));
   for (const a of asociacionesRes.filas) sumar(a.matching_key, a.monto);
-  for (const a of archivadasRes.filas) sumar(a.matching_key, a.monto);
+  for (const a of archivadasRes.filas) {
+    if (esDelDiaDeLaCarga(a, ultimaCargaRes.carga)) continue;
+    sumar(a.matching_key, a.monto);
+  }
   for (const s of saldosRes.filas) if (s.matching_key) sumar(s.matching_key, s.disponible);
 
   const sellados = new Set(selladosRes.filas.map((r) => r.matching_key));
