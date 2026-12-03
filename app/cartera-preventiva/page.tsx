@@ -3,7 +3,7 @@ import CarteraPreventivaView from "@/components/CarteraPreventivaView";
 
 export default function CarteraPreventivaPage() {
   return (
-    <DashboardShell>
+    <DashboardShell recogida>
       <CarteraPreventivaView />
     </DashboardShell>
   );

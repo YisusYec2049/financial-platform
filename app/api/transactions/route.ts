@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase } from "@/lib/errores";
 import { sanitizeSearch } from "@/lib/search";
 import { categoriaDe, coincideCategoria, fetchApartados } from "@/lib/apartados";
 
@@ -35,7 +36,7 @@ export async function GET(req: NextRequest) {
   // en 1.000 filas sin avisar y los apartados que se caían del corte se pintaban
   // "Normal" (ver lib/apartados.ts).
   const { apartados, error: errApartados } = await fetchApartados(supabase);
-  if (errApartados) return NextResponse.json({ error: errApartados }, { status: 500 });
+  if (errApartados) return errorDeBase({ message: errApartados }, { ruta: "/api/transactions", user, lectura: true });
 
   // Los filtros que SÍ puede aplicar la base, en una sola función: el filtro de
   // categoría se resuelve acá en JS (ver abajo) y necesita rearmar la consulta
@@ -98,7 +99,7 @@ export async function GET(req: NextRequest) {
     }
 
     const llaves = [...apartados.entries()]
-      .filter(([, a]) => coincideCategoria(categoriaDe(a), categoria))
+      .filter(([, a]) => categoria === "apartados" || coincideCategoria(categoriaDe(a), categoria))
       .map(([k]) => k);
     // 300 llaves por lote: con 800 ya se roza el tope de URL del gateway, y una
     // llave que no entra en la consulta se leería como "este pago no es de esta
@@ -138,7 +139,7 @@ export async function GET(req: NextRequest) {
     errorMsg = res.error?.message ?? null;
   }
 
-  if (errorMsg) return NextResponse.json({ error: errorMsg }, { status: 500 });
+  if (errorMsg) return errorDeBase({ message: errorMsg }, { ruta: "/api/transactions", user, lectura: true });
 
   // Alertas visuales (§2.5, no son filtros): documento repetido el mismo día,
   // resaltado aparte si además coincide el monto (posible doble cobro).

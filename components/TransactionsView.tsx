@@ -1,13 +1,15 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef } from "react";
-import Link from "next/link";
+import { Fragment, useEffect, useState, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
 import { useSessionState } from "@/lib/useSessionState";
 import { useReproceso } from "@/lib/useReproceso";
 import { useDocumentHistory } from "@/lib/useDocumentHistory";
 import DocumentHistoryHint from "@/components/DocumentHistoryHint";
+import AvisoError from "@/components/AvisoError";
+import { avisoDe, avisoUsuario, errorDeRespuesta, type Aviso } from "@/lib/aviso";
 import { etiquetaCategoria } from "@/lib/apartados";
+import "@/styles/rediseno/consolidado.css";
 
 type Transaction = {
   id: string;
@@ -29,17 +31,14 @@ type Transaction = {
   alerta_posible_doble_cobro: boolean;
 };
 
-const CATEGORIA_BADGE: Record<string, string> = {
-  normal: "bg-gray-100 text-gray-600",
-  matricula: "bg-brand-50 text-brand-700",
-  cesantias: "bg-emerald-50 text-emerald-700",
-  pago_llave: "bg-amber-50 text-amber-700",
-  numeros_uc: "bg-violet-50 text-violet-700",
-  cheque: "bg-rose-50 text-rose-700",
-  otros: "bg-slate-100 text-slate-700",
-};
 
 const PAGO_UNICO_THRESHOLD = 2_000_000;
+
+/** El día en hora Colombia (la app puede correr en UTC), corrido `delta` días. */
+function diaBogota(delta: number): string {
+  const d = new Date(Date.now() + delta * 86_400_000);
+  return d.toLocaleDateString("en-CA", { timeZone: "America/Bogota" });
+}
 
 export default function TransactionsView() {
   const [data, setData]                   = useState<Transaction[]>([]);
@@ -55,15 +54,27 @@ export default function TransactionsView() {
   const [categoria, setCategoria]         = useSessionState("transactions.categoria", "");
   const [methods, setMethods]             = useState<{ label: string; value: string }[]>([]);
   const [lastUpdate, setLastUpdate]       = useState<Date | null>(null);
-  const [fetchError, setFetchError]       = useState("");
-  const [dropdownOpen, setDropdownOpen]   = useState(false);
+  const [fetchError, setFetchError]       = useState<Aviso | null>(null);
+  // Lo que no es un error: "se descargaron las primeras 50.000 filas".
+  const [fetchNota, setFetchNota]         = useState("");
+  // Lo que abre animado, cierra animado (regla del lienzo): el `…Cierra` deja el
+  // elemento montado los 300-400 ms de su salida.
+  const [dlAbierto, setDlAbierto]         = useState(false);
+  const [dlCierra, setDlCierra]           = useState(false);
+  const [panelAbierto, setPanelAbierto]   = useState(false);
+  const [panelCierra, setPanelCierra]     = useState(false);
+  const [menuApartar, setMenuApartar]     = useState<string | null>(null);
+  const [menuCierra, setMenuCierra]       = useState(false);
+  const [editando, setEditando]           = useState<string | null>(null);
+  // «Para revisar»: solo las filas con alerta de la página que se ve.
+  const [soloRevisar, setSoloRevisar]     = useState(false);
   const [newRecords, setNewRecords]       = useState(false);
   const [docEdits, setDocEdits]           = useState<Record<string, string>>({});
   const [correoEdits, setCorreoEdits]     = useState<Record<string, string>>({});
   const [pagoUnicoChecked, setPagoUnicoChecked] = useState<Record<string, boolean>>({});
   const [rowSaving, setRowSaving]         = useState<string | null>(null);
   const [rowMessage, setRowMessage]       = useState<Record<string, string>>({});
-  const [rowError, setRowError]           = useState<Record<string, string>>({});
+  const [rowError, setRowError]           = useState<Record<string, Aviso | null>>({});
   const [removePatternOffer, setRemovePatternOffer] = useState<Record<string, string>>({});
   const [otrosPanelOpen, setOtrosPanelOpen]     = useState<Record<string, boolean>>({});
   const [otrosNota, setOtrosNota]               = useState<Record<string, string>>({});
@@ -109,7 +120,8 @@ export default function TransactionsView() {
     const signal = abortControllerRef.current.signal;
 
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     const params = new URLSearchParams();
     if (search)        params.set("search", search);
     if (paymentMethod) params.set("payment_method", paymentMethod);
@@ -123,7 +135,7 @@ export default function TransactionsView() {
     try {
       const res  = await fetch(`/api/transactions?${params}`, { signal });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cargar datos");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudieron cargar los pagos");
       setData(json.data || []);
       setTotal(json.count || 0);
       setLastUpdate(new Date());
@@ -131,7 +143,7 @@ export default function TransactionsView() {
       cargarHistorial(json.data || []);
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;
-      setFetchError(err instanceof Error ? err.message : "Error inesperado");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
@@ -193,32 +205,43 @@ export default function TransactionsView() {
 
   const totalPages = Math.ceil(total / PAGE_SIZE);
 
-  const handleLogout = async () => {
-    const { createClient } = await import("@/lib/supabase/client");
-    const supabase = createClient();
-    await supabase.auth.signOut();
-    window.location.href = "/login";
-  };
-
 
   const handlePage = (p: number) => {
     setPage(p);
     fetchData(p);
   };
 
+  const alternarDl = () => {
+    if (!dlAbierto) { setDlAbierto(true); setDlCierra(false); return; }
+    setDlCierra(true);
+    setTimeout(() => { setDlAbierto(false); setDlCierra(false); }, 300);
+  };
+  const alternarPanel = () => {
+    if (!panelAbierto) { setPanelAbierto(true); setPanelCierra(false); return; }
+    setPanelCierra(true);
+    setTimeout(() => { setPanelAbierto(false); setPanelCierra(false); }, 400);
+  };
+  const alternarMenu = (mk: string) => {
+    if (menuApartar !== mk) { setMenuApartar(mk); setMenuCierra(false); return; }
+    setMenuCierra(true);
+    setTimeout(() => { setMenuApartar((m) => (m === mk ? null : m)); setMenuCierra(false); }, 400);
+  };
+
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setDropdownOpen(false);
+        if (dlAbierto) alternarDl();
       }
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dlAbierto]);
 
   const downloadExcel = async () => {
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     const params = new URLSearchParams();
     if (search)        params.set("search", search);
     if (paymentMethod) params.set("payment_method", paymentMethod);
@@ -231,26 +254,26 @@ export default function TransactionsView() {
     try {
       const res  = await fetch(`/api/transactions/download?${params}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo descargar el archivo");
       const allRows = json.data || [];
       if (json.truncated) {
-        setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros de fecha para acotar la búsqueda.");
+        setFetchNota("Se descargaron las primeras 50.000 filas. Usa los filtros de fecha para acotar la búsqueda.");
       }
       const ws = XLSX.utils.json_to_sheet(allRows);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Transacciones");
       XLSX.writeFile(wb, `transacciones_${new Date().toISOString().slice(0, 10)}.xlsx`);
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Error al descargar el archivo");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
   };
 
   const downloadCSV = async () => {
-    setDropdownOpen(false);
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     const params = new URLSearchParams();
     if (search)        params.set("search", search);
     if (paymentMethod) params.set("payment_method", paymentMethod);
@@ -263,9 +286,9 @@ export default function TransactionsView() {
     try {
       const res  = await fetch(`/api/transactions/download?${params}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo descargar el archivo");
       if (json.truncated) {
-        setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros de fecha para acotar la búsqueda.");
+        setFetchNota("Se descargaron las primeras 50.000 filas. Usa los filtros de fecha para acotar la búsqueda.");
       }
       const rows: Record<string, unknown>[] = json.data || [];
       if (rows.length === 0) return;
@@ -290,7 +313,7 @@ export default function TransactionsView() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Error al descargar el archivo");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
@@ -300,16 +323,29 @@ export default function TransactionsView() {
   // matrícula/cesantías, corregir el documento) debe poder reprocesarse de
   // inmediato en vez de esperar al cron (spec §6). Best-effort: si falla, no
   // bloquea ni revierte lo ya guardado.
-  const { fireTrigger, reprocesoBadge, marcaFila } = useReproceso(() => fetchData(page));
+  const { fireTrigger, reprocesando, reprocesoBadge, marcaFila } = useReproceso(() => fetchData(page));
+
+  // 🔵 Un botón que guarda se bloquea mientras otro guarda, y apartar/desmarcar
+  // también mientras recalcula (pedido del 2/12/2026). El ref frena el doble clic
+  // en el mismo instante, antes de que React alcance a pintar el botón apagado.
+  const enCursoRef = useRef(false);
+  const ocupado = rowSaving !== null || reprocesando;
+  const empezar = (key: string) => {
+    if (enCursoRef.current) return false;
+    enCursoRef.current = true;
+    setRowSaving(key);
+    return true;
+  };
+  const terminar = () => { enCursoRef.current = false; setRowSaving(null); };
 
   const handleMarcar = async (row: Transaction, tipo: "matricula" | "cesantias" | "otros") => {
     const nota = tipo === "otros" ? (otrosNota[row.matching_key] ?? "").trim() : undefined;
     if (tipo === "otros" && !nota) {
-      setRowError((prev) => ({ ...prev, [row.matching_key]: "El motivo es requerido" }));
+      setRowError((prev) => ({ ...prev, [row.matching_key]: avisoUsuario("Falta el motivo", "Elige uno de la lista o crea uno nuevo.") }));
       return;
     }
-    setRowSaving(row.matching_key);
-    setRowError((prev) => ({ ...prev, [row.matching_key]: "" }));
+    if (ocupado || !empezar(row.matching_key)) return;
+    setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     setRowMessage((prev) => ({ ...prev, [row.matching_key]: "" }));
     try {
       const res  = await fetch("/api/transactions/mark", {
@@ -323,7 +359,7 @@ export default function TransactionsView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al marcar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo apartar el pago");
       setData((prev) => prev.map((r) => r.matching_key === row.matching_key
         ? { ...r, categoria: tipo, motivo: tipo === "otros" ? (nota ?? null) : null }
         : r));
@@ -338,20 +374,20 @@ export default function TransactionsView() {
       // Acción sobre UN pago → reproceso puntual (spec "Reproceso de un solo pago").
       fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.matching_key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
   const handleDesmarcar = async (row: Transaction) => {
-    setRowSaving(row.matching_key);
-    setRowError((prev) => ({ ...prev, [row.matching_key]: "" }));
+    if (ocupado || !empezar(row.matching_key)) return;
+    setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     try {
       const wasCesantias = row.categoria === "cesantias";
       const res  = await fetch(`/api/pagos-apartados?matching_key=${encodeURIComponent(row.matching_key)}`, { method: "DELETE" });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al desmarcar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo desmarcar el pago");
       setData((prev) => prev.map((r) => r.matching_key === row.matching_key ? { ...r, categoria: "normal" } : r));
       setRowMessage((prev) => ({ ...prev, [row.matching_key]: "Desmarcado. Vuelve al flujo normal." }));
       if (wasCesantias && row.transaction_code_1) {
@@ -360,9 +396,9 @@ export default function TransactionsView() {
       // Acción sobre UN pago → reproceso puntual.
       fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.matching_key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -381,11 +417,11 @@ export default function TransactionsView() {
     }
   };
 
-  const handleSaveDocumento = async (row: Transaction) => {
-    const nuevo = (docEdits[row.matching_key] ?? row.identification).trim();
+  const handleSaveDocumento = async (row: Transaction, opts?: { enLote?: boolean; valor?: string }) => {
+    const nuevo = (opts?.valor ?? docEdits[row.matching_key] ?? row.identification).trim();
     if (!nuevo || nuevo === row.identification) return;
-    setRowSaving(row.matching_key);
-    setRowError((prev) => ({ ...prev, [row.matching_key]: "" }));
+    if (!empezar(row.matching_key)) return;
+    setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     setRowMessage((prev) => ({ ...prev, [row.matching_key]: "" }));
     try {
       const res  = await fetch("/api/transactions/correct-document", {
@@ -394,7 +430,7 @@ export default function TransactionsView() {
         body: JSON.stringify({ matching_key: row.matching_key, documento_corregido: nuevo }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al corregir el documento");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo corregir el documento");
       setData((prev) => prev.map((r) => r.matching_key === row.matching_key ? { ...r, identification: nuevo } : r));
       setDocEdits((prev) => {
         const next = { ...prev };
@@ -405,11 +441,11 @@ export default function TransactionsView() {
       // por número (aplicarlas a ciegas le pisó el documento a otra persona).
       setRowMessage((prev) => ({ ...prev, [row.matching_key]: "Documento corregido para este pago. Se aplicará al terminar el recálculo." }));
       // Acción sobre UN pago → reproceso puntual (spec "Reproceso de un solo pago").
-      fireTrigger(row.matching_key, { matchingKey: row.matching_key });
+      if (!opts?.enLote) fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.matching_key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -424,11 +460,11 @@ export default function TransactionsView() {
   //
   // No hay sugerencia tipo DocumentHistoryHint: no existe tabla de correcciones
   // de correo (la ruta no escribe documento_correcciones cuando solo cambia esto).
-  const handleSaveCorreo = async (row: Transaction) => {
-    const nuevo = (correoEdits[row.matching_key] ?? row.email ?? "").trim();
+  const handleSaveCorreo = async (row: Transaction, opts?: { enLote?: boolean; valor?: string }) => {
+    const nuevo = (opts?.valor ?? correoEdits[row.matching_key] ?? row.email ?? "").trim();
     if (!nuevo || nuevo === row.email) return;
-    setRowSaving(row.matching_key);
-    setRowError((prev) => ({ ...prev, [row.matching_key]: "" }));
+    if (!empezar(row.matching_key)) return;
+    setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     setRowMessage((prev) => ({ ...prev, [row.matching_key]: "" }));
     try {
       const res  = await fetch("/api/transactions/correct-document", {
@@ -437,7 +473,7 @@ export default function TransactionsView() {
         body: JSON.stringify({ matching_key: row.matching_key, correo_corregido: nuevo }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al corregir el correo");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo corregir el correo");
       setData((prev) => prev.map((r) => r.matching_key === row.matching_key ? { ...r, email: nuevo } : r));
       setCorreoEdits((prev) => {
         const next = { ...prev };
@@ -446,503 +482,438 @@ export default function TransactionsView() {
       });
       setRowMessage((prev) => ({ ...prev, [row.matching_key]: "Correo corregido para este pago. Se aplicará al terminar el recálculo." }));
       // Acción sobre UN pago → reproceso puntual (spec "Reproceso de un solo pago").
-      fireTrigger(row.matching_key, { matchingKey: row.matching_key });
+      if (!opts?.enLote) fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.matching_key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
+
+  // 🔵 Documento y correo NO se bloquean mientras algo guarda o recalcula: lo que se
+  // corrige en ese rato queda EN ESPERA —se ve en la casilla, no se guarda— y al
+  // terminar se manda todo junto, con UN solo recálculo (pedido del 2/12/2026, el
+  // mismo de Cartera). Apartar/desmarcar sí se bloquean: sacan el pago del proceso.
+  // ⚠️ Con un solo pago el recálculo sigue siendo puntual; con varios va SIN
+  // matchingKey (la cadena completa): el modo puntual reprocesa un solo pago.
+  type CambioEnEspera = { tipo: "doc" | "correo"; matchingKey: string; valor: string };
+  const [enEspera, setEnEspera] = useState<Record<string, CambioEnEspera>>({});
+  const loteRef = useRef(false);
+  const guardarOEsperar = (cambio: CambioEnEspera, row: Transaction) => {
+    if (ocupado) {
+      setEnEspera((prev) => ({ ...prev, [`${cambio.tipo}:${cambio.matchingKey}`]: cambio }));
+      return;
+    }
+    if (cambio.tipo === "doc") handleSaveDocumento(row);
+    else handleSaveCorreo(row);
+  };
+  const nEnEspera = Object.keys(enEspera).length;
+  useEffect(() => {
+    if (reprocesando || rowSaving !== null || loteRef.current || nEnEspera === 0) return;
+    loteRef.current = true;
+    const cambios = Object.values(enEspera);
+    (async () => {
+      setEnEspera({});
+      for (const c of cambios) {
+        // La fila RECIÉN leída: el recálculo que se esperaba pudo haberla cambiado.
+        const row = data.find((r) => r.matching_key === c.matchingKey);
+        if (!row) continue;
+        if (c.tipo === "doc") await handleSaveDocumento(row, { enLote: true, valor: c.valor });
+        else await handleSaveCorreo(row, { enLote: true, valor: c.valor });
+      }
+      loteRef.current = false;
+      const llaves = [...new Set(cambios.map((c) => c.matchingKey))];
+      if (llaves.length === 1) fireTrigger(llaves[0], { matchingKey: llaves[0] });
+      else if (llaves.length > 1) fireTrigger();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reprocesando, rowSaving, nEnEspera]);
+  useEffect(() => {
+    if (nEnEspera === 0) return;
+    const avisar = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", avisar);
+    return () => window.removeEventListener("beforeunload", avisar);
+  }, [nEnEspera]);
 
   const fmt = (v: string | null) => v || "—";
   const fmtMonto = (v: number | null) =>
     v != null ? new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(v) : "—";
 
-  const PANEL = "bg-white rounded-2xl border border-black/[0.06] shadow-[0_1px_1px_rgba(0,0,0,0.03),0_8px_20px_-12px_rgba(0,0,0,0.15)]";
-  const INPUT = "border border-black/10 bg-gray-50/60 rounded-xl px-3 py-1.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors";
+
+  // ── Rediseño (lienzo «3 · Consolidado», Filtros B) ──────────────────────────
+  const SVG = { fill: "none", stroke: "currentColor", strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+  const LAPIZ = <svg width="13" height="13" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>;
+  const CHECK = <svg width="14" height="14" viewBox="0 0 24 24" strokeWidth={2.6} {...SVG}><path d="M20 6 9 17l-5-5" /></svg>;
+  const EQUIS = <svg width="12" height="12" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="M6 6l12 12M18 6 6 18" /></svg>;
+
+  const hoyISO = diaBogota(0);
+  const ayerISO = diaBogota(-1);
+  const etiquetaDia = (iso: string) => {
+    if (!iso) return "Sin fecha";
+    const d = new Date(`${iso}T12:00:00`);
+    const largo = d.toLocaleDateString("es-CO", { weekday: "long", day: "numeric", month: "long" });
+    return iso === hoyISO ? `Hoy · ${largo}` : iso === ayerISO ? `Ayer · ${largo}` : largo.charAt(0).toUpperCase() + largo.slice(1);
+  };
+  const nomDia = (iso: string) => iso === hoyISO ? "hoy" : iso === ayerISO ? "ayer" : iso.split("-").reverse().join("/");
+
+  // «Para revisar» se calcula sobre la página que se ve: las alertas las arma la ruta
+  // solo para esa página (no hay una columna en la base). Por eso el número dice
+  // «en esta página» y no se presenta como un total.
+  const revisar = (r: Transaction) => r.alerta_posible_doble_cobro || r.alerta_documento_repetido || !!r.matching_key?.endsWith("(duplicado)");
+  const nRevisar = data.filter(revisar).length;
+  const segmento = soloRevisar ? "revisar" : categoria === "apartados" ? "apartados" : "todos";
+  const visibles = soloRevisar ? data.filter(revisar) : data;
+
+  const dias: { iso: string; filas: Transaction[] }[] = [];
+  for (const r of visibles) {
+    const iso = (r.registration_date || "").slice(0, 10);
+    const ult = dias[dias.length - 1];
+    if (ult && ult.iso === iso) ult.filas.push(r);
+    else dias.push({ iso, filas: [r] });
+  }
+
+  const CATS: [string, string][] = [["normal", "Normal"], ["matricula", "Matrícula"], ["cesantias", "Cesantías"], ["pago_llave", "Pago por llave"], ["numeros_uc", "Números de UC"], ["cheque", "Cheque"], ["otros", "Otros (todos los motivos)"]];
+  const nomCategoria = (c: string) => c.startsWith("otros:") ? `Otros: ${c.slice(6)}` : (CATS.find((x) => x[0] === c)?.[1] ?? c);
+  const nomMedio = (v: string) => methods.find((m) => m.value === v)?.label ?? v;
+
+  const activos: { txt: string; quitar: () => void }[] = [];
+  if (paymentMethod) activos.push({ txt: `Medio de pago: ${nomMedio(paymentMethod)}`, quitar: () => { setPaymentMethod(""); setPage(1); } });
+  if (categoria && categoria !== "apartados") activos.push({ txt: `Categoría: ${nomCategoria(categoria)}`, quitar: () => { setCategoria(""); setPage(1); } });
+  if (payFrom || payTo) activos.push({ txt: payFrom && payFrom === payTo ? `Pago: ${nomDia(payFrom)}` : `Pago ${payFrom ? `desde ${nomDia(payFrom)} ` : ""}${payTo ? `hasta ${nomDia(payTo)}` : ""}`, quitar: () => { setPayFrom(""); setPayTo(""); setPage(1); } });
+  if (regFrom || regTo) activos.push({ txt: regFrom && regFrom === regTo ? `Registro: ${nomDia(regFrom)}` : `Registro ${regFrom ? `desde ${nomDia(regFrom)} ` : ""}${regTo ? `hasta ${nomDia(regTo)}` : ""}`, quitar: () => { setRegFrom(""); setRegTo(""); setPage(1); } });
+  const limpiar = () => { setPaymentMethod(""); setCategoria(categoria === "apartados" ? "apartados" : ""); setPayFrom(""); setPayTo(""); setRegFrom(""); setRegTo(""); setPage(1); };
+
+  const desde = Math.max(1, Math.min(page - 2, Math.max(1, totalPages - 4)));
+  const paginas = Array.from({ length: Math.min(5, Math.max(totalPages, 1)) }, (_, i) => desde + i).filter((n) => n <= Math.max(totalPages, 1));
+
+  const editar = (campo: "doc" | "correo", row: Transaction) => {
+    setEditando(`${campo}:${row.matching_key}`);
+    if (campo === "doc") setDocEdits((prev) => ({ ...prev, [row.matching_key]: prev[row.matching_key] ?? row.identification ?? "" }));
+    else setCorreoEdits((prev) => ({ ...prev, [row.matching_key]: prev[row.matching_key] ?? row.email ?? "" }));
+  };
+  const soltarEdicion = (campo: "doc" | "correo", row: Transaction) => {
+    setEditando(null);
+    if (campo === "doc") setDocEdits((prev) => { const n = { ...prev }; delete n[row.matching_key]; return n; });
+    else setCorreoEdits((prev) => { const n = { ...prev }; delete n[row.matching_key]; return n; });
+  };
+
+  const rangoFechas = (de: string, a: string, setDe: (v: string) => void, setA: (v: string) => void) => (
+    <>
+      <div className="chipsF">
+        {([["", "Todos los días"], [hoyISO, `Hoy · ${hoyISO.slice(8)}/${hoyISO.slice(5, 7)}`], [ayerISO, `Ayer · ${ayerISO.slice(8)}/${ayerISO.slice(5, 7)}`]] as [string, string][]).map(([v, n]) => (
+          <button key={n} type="button" className={`chip ${(v === "" ? !de && !a : de === v && a === v) ? "on" : ""}`} onClick={() => { setDe(v); setA(v); setPage(1); }}>{n}</button>
+        ))}
+      </div>
+      <div className="rango">
+        <label>Desde <input type="date" value={de} onChange={(e) => { setDe(e.target.value); setPage(1); }} /></label>
+        <label>hasta <input type="date" value={a} onChange={(e) => { setA(e.target.value); setPage(1); }} /></label>
+      </div>
+    </>
+  );
 
   return (
-    <div className="p-5 pb-8 space-y-4">
+    <div className="rd-consol">
       {reprocesoBadge}
-      {/* Header */}
-      <div className={`${PANEL} animate-slide-down px-6 py-4 flex items-center justify-between flex-wrap gap-3`}>
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-lg font-semibold text-gray-900">Transacciones consolidadas</h1>
-          <span className="flex items-center gap-1.5 bg-green-50 text-green-700 text-xs font-medium px-2.5 py-1 rounded-full">
-            <span className="w-1.5 h-1.5 bg-green-500 rounded-full animate-pulse" />
-            En vivo
-          </span>
-          {lastUpdate && (
-            <span className="text-xs text-gray-400">
-              Actualizado: {lastUpdate.toLocaleTimeString("es-CO")}
-            </span>
-          )}
-        </div>
-        <div className="flex gap-2">
-          {/* Cruce de Cartera */}
-          <Link
-            href="/cruce"
-            className="flex items-center gap-1.5 border border-black/10 text-brand-700 text-sm px-3.5 py-1.5 rounded-full hover:bg-brand-50 hover:-translate-y-px active:scale-95 active:translate-y-0 transition-all duration-200 ease-(--ease-spring)"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7h12m0 0l-4-4m4 4l-4 4M16 17H4m0 0l4 4m-4-4l4-4" />
-            </svg>
-            Cruce de Cartera
-          </Link>
-
-          {/* Dropdown de descarga */}
-          <div ref={dropdownRef} className="relative">
-            <button
-              onClick={() => setDropdownOpen((o) => !o)}
-              disabled={loading}
-              className="flex items-center gap-1.5 bg-brand-600 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-brand-700 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-              </svg>
-              Descargar
-              <svg className={`w-3 h-3 ml-0.5 transition-transform duration-200 ease-(--ease-spring) ${dropdownOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-              </svg>
-            </button>
-            {dropdownOpen && (
-              <div className="animate-pop-in origin-top-right absolute right-0 mt-1.5 w-44 bg-white border border-black/[0.06] rounded-xl shadow-[0_8px_24px_-8px_rgba(0,0,0,0.2)] z-50 overflow-hidden py-1">
-                <button
-                  onClick={() => { setDropdownOpen(false); downloadExcel(); }}
-                  className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-                >
-                  Descargar Excel
-                </button>
-                <button
-                  onClick={downloadCSV}
-                  className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-                >
-                  Descargar CSV
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Cerrar sesión */}
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-1.5 bg-red-500 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-red-600 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring)"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
-            </svg>
-            Cerrar sesión
-          </button>
-        </div>
-      </div>
-
-      {/* Filtros */}
-      <div className={`${PANEL} animate-fade-in [animation-delay:60ms] px-6 py-4 space-y-3`}>
-        <div className="flex gap-3 flex-wrap items-center">
-          <div className="relative w-80">
-            <svg className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z" />
-            </svg>
-            <input
-              type="text"
-              placeholder="Buscar por documento, código transacción, correo o VAL..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className={`w-full ${INPUT} rounded-full pl-9 pr-3.5`}
-            />
-          </div>
-          <select
-            value={paymentMethod}
-            onChange={(e) => { setPaymentMethod(e.target.value); setPage(1); }}
-            className={INPUT}
-          >
-            <option value="" className="text-gray-900">Todos los medios</option>
-            {methods.map((m) => (
-              <option key={m.value} value={m.value} className="text-gray-900">{m.label}</option>
-            ))}
-          </select>
-          <select
-            value={categoria}
-            onChange={(e) => { setCategoria(e.target.value); setPage(1); }}
-            className={INPUT}
-          >
-            <option value="" className="text-gray-900">Todas las categorías</option>
-            <option value="normal" className="text-gray-900">Normal</option>
-            <option value="matricula" className="text-gray-900">Matrícula</option>
-            <option value="cesantias" className="text-gray-900">Cesantías</option>
-            <option value="pago_llave" className="text-gray-900">Pago por llave</option>
-            <option value="numeros_uc" className="text-gray-900">Números de UC</option>
-            <option value="cheque" className="text-gray-900">Cheque</option>
-            <option value="otros" className="text-gray-900">Otros (todos los motivos)</option>
-            {motivos.length > 0 && (
-              <optgroup label="Motivos de Otros">
-                {motivos.map((m) => (
-                  <option key={m.nombre} value={`otros:${m.nombre}`} className="text-gray-900">
-                    {m.nombre}{m.usos > 0 ? ` (${m.usos})` : ""}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </select>
-        </div>
-
-        <div className="flex gap-6 flex-wrap text-sm text-gray-600 items-center">
-          <div className="flex items-center gap-2">
-            <span className="font-medium">Fecha Registro</span>
-            <input type="date" value={regFrom} onChange={(e) => { setRegFrom(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-            <span>→</span>
-            <input type="date" value={regTo} onChange={(e) => { setRegTo(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="font-medium">Fecha Pago</span>
-            <input type="date" value={payFrom} onChange={(e) => { setPayFrom(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-            <span>→</span>
-            <input type="date" value={payTo} onChange={(e) => { setPayTo(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-          </div>
-          {(search || paymentMethod || regFrom || regTo || payFrom || payTo || categoria) && (
-            <button
-              onClick={() => { setSearch(""); setPaymentMethod(""); setRegFrom(""); setRegTo(""); setPayFrom(""); setPayTo(""); setCategoria(""); setPage(1); }}
-              className="text-red-500 hover:text-red-700 text-xs underline"
-            >
-              Limpiar filtros
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Conteo */}
-      <div className="px-1 text-sm text-gray-500">
-        {loading ? "Cargando..." : `${total.toLocaleString("es-CO")} registros encontrados`}
-      </div>
-
-      {fetchError && (
-        <div className="text-sm text-red-600 bg-red-50 border border-red-200/80 rounded-xl px-3.5 py-2">
-          {fetchError}
-        </div>
-      )}
-
-      {newRecords && (
-        <button
-          onClick={() => fetchData(1)}
-          className="animate-slide-down w-full flex items-center justify-center gap-2 bg-brand-600 hover:bg-brand-700 hover:brightness-105 active:scale-[0.98] text-white text-sm font-medium px-4 py-2 rounded-full shadow-sm transition-all duration-200 ease-(--ease-spring)"
-        >
-          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
-          Hay nuevos registros — clic para actualizar
-        </button>
-      )}
-
-      {/* Tabla */}
-      <div className={`${PANEL} animate-fade-in [animation-delay:100ms] overflow-hidden`}>
-        <div ref={tableContainerRef} className="overflow-auto max-h-[65vh]">
-          <table className="w-full text-sm border-collapse">
-            <thead className="sticky top-0 z-10">
-              <tr className="bg-gray-50 text-gray-500 text-left border-b border-black/[0.06]">
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Registro</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Documento</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 1</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 2</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Correo</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Programa</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Teléfono</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Valor</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Medio de Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Categoría</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Acciones</th>
-              </tr>
-            </thead>
-            <tbody key={page} className="divide-y divide-gray-100 animate-fade-in">
-              {loading && data.length === 0 ? (
-                Array.from({ length: 8 }).map((_, i) => (
-                  <tr key={i}>
-                    {Array.from({ length: 12 }).map((_, j) => (
-                      <td key={j} className="px-4 py-3">
-                        <div className="h-3 bg-gray-200 rounded animate-pulse" style={{ width: `${60 + (i * j * 7) % 40}%` }} />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              ) : data.length === 0 ? (
-                <tr>
-                  <td colSpan={12} className="text-center py-12 text-gray-400">No hay registros</td>
-                </tr>
-              ) : (
-                data.map((row) => {
-                  const saving = rowSaving === row.matching_key;
-                  const isNormal = row.categoria === "normal";
-                  const patternOffer = removePatternOffer[row.matching_key];
-                  const docValue = docEdits[row.matching_key] ?? row.identification;
-                  const docChanged = docValue.trim() !== "" && docValue.trim() !== row.identification;
-                  const correoValue = correoEdits[row.matching_key] ?? row.email ?? "";
-                  const correoChanged = correoValue.trim() !== "" && correoValue.trim() !== row.email;
-                  return (
-                  <tr key={row.id} className="hover:bg-gray-50/70 transition-colors duration-100 align-top">
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.registration_date)}</td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-1">
-                          {row.alerta_posible_doble_cobro && (
-                            <span title="Mismo documento, mismo día y mismo monto: posible doble cobro" className="text-red-600 text-xs">⚠️</span>
-                          )}
-                          {!row.alerta_posible_doble_cobro && row.alerta_documento_repetido && (
-                            <span title="Este documento tiene más de un pago el mismo día" className="text-amber-600 text-xs">⚠️</span>
-                          )}
-                          {row.matching_key?.endsWith("(duplicado)") && (
-                            <span title="Llave duplicada: Bancolombia generó la misma llave para dos pagos el mismo día" className="text-purple-600 text-xs">⚠️</span>
-                          )}
-                          <input
-                            type="text"
-                            value={docValue}
-                            onChange={(e) => setDocEdits((prev) => ({ ...prev, [row.matching_key]: e.target.value }))}
-                            disabled={saving}
-                            className="w-28 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                          />
-                          {docChanged && (
-                            <button
-                              onClick={() => handleSaveDocumento(row)}
-                              disabled={saving}
-                              title="Guardar corrección de documento"
-                              className="text-xs px-1.5 py-1 rounded-lg bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                            >
-                              ✓
-                            </button>
-                          )}
-                        </div>
-                        <DocumentHistoryHint
-                          matchingKey={row.matching_key}
-                          documento={row.identification}
-                          correcciones={correcciones}
-                          onSugerencia={(doc) => setDocEdits((prev) => ({ ...prev, [row.matching_key]: doc }))}
-                        />
-                      </div>
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.payment_date)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.transaction_code_1)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.transaction_code_2)}</td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="text"
-                          value={correoValue}
-                          onChange={(e) => setCorreoEdits((prev) => ({ ...prev, [row.matching_key]: e.target.value }))}
-                          disabled={saving}
-                          title="Correo de este pago (editable)"
-                          className="w-48 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                        />
-                        {correoChanged && (
-                          <button
-                            onClick={() => handleSaveCorreo(row)}
-                            disabled={saving}
-                            title="Guardar corrección de correo"
-                            className="text-xs px-1.5 py-1 rounded-lg bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                          >
-                            ✓
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.program)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.phone)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">
-                      <div className="flex items-center gap-1">
-                        {fmtMonto(row.payment_amount)}
-                        {row.payment_amount > PAGO_UNICO_THRESHOLD && isNormal && (
-                          <span title="Monto alto: posible pago único / matrícula, solo sugerencia" className="text-brand-600 text-xs">💡</span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <span className="bg-brand-50 text-brand-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">
-                        {fmt(row.payment_method)}
-                      </span>
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <span className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${CATEGORIA_BADGE[row.categoria] ?? "bg-gray-100 text-gray-600"}`}>
-                        {/* El motivo es parte de la categoría: un pago de "Otros"
-                            sin él se leía igual que los otros 110. */}
-                        {etiquetaCategoria(row.categoria, row.motivo)}
-                      </span>
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex flex-col gap-1 min-w-[150px]">
-                        {isNormal ? (
-                          <>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                onClick={() => handleMarcar(row, "matricula")}
-                                disabled={saving}
-                                className="text-xs px-2 py-1 rounded-lg border border-brand-300 text-brand-700 hover:bg-brand-50 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                              >
-                                Matrícula
-                              </button>
-                              <label className="flex items-center gap-1 text-[11px] text-gray-500 cursor-pointer select-none">
-                                <input
-                                  type="checkbox"
-                                  checked={!!pagoUnicoChecked[row.matching_key]}
-                                  onChange={(e) => setPagoUnicoChecked((prev) => ({ ...prev, [row.matching_key]: e.target.checked }))}
-                                  className="rounded border-gray-300 text-brand-600 focus:ring-brand-500/50"
-                                />
-                                único
-                              </label>
-                            </div>
-                            <button
-                              onClick={() => handleMarcar(row, "cesantias")}
-                              disabled={saving}
-                              className="text-xs px-2 py-1 rounded-lg border border-emerald-300 text-emerald-700 hover:bg-emerald-50 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                            >
-                              Cesantías
-                            </button>
-                            <button
-                              onClick={() => setOtrosPanelOpen((prev) => ({ ...prev, [row.matching_key]: !prev[row.matching_key] }))}
-                              disabled={saving}
-                              className="text-xs px-2 py-1 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                            >
-                              Otros
-                            </button>
-                            {otrosPanelOpen[row.matching_key] && (
-                              <div className="animate-fade-in bg-slate-50 border border-slate-200 rounded-lg p-2 space-y-1.5 w-56">
-                                <label className="block text-[11px] text-gray-500">Motivo</label>
-                                {/* 🔴 Se ELIGE de la lista; escribir es la excepción.
-                                    Con el campo libre, "Certificado" entró de nueve
-                                    formas distintas (63 pagos) y el filtro no servía
-                                    para nada. */}
-                                {!motivoNuevo[row.matching_key] && motivos.length > 0 ? (
-                                  <select
-                                    value={otrosNota[row.matching_key] ?? ""}
-                                    onChange={(e) => {
-                                      if (e.target.value === "__nuevo__") {
-                                        setMotivoNuevo((prev) => ({ ...prev, [row.matching_key]: true }));
-                                        setOtrosNota((prev) => ({ ...prev, [row.matching_key]: "" }));
-                                      } else {
-                                        setOtrosNota((prev) => ({ ...prev, [row.matching_key]: e.target.value }));
-                                      }
-                                    }}
-                                    disabled={saving}
-                                    className="w-full border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50"
-                                  >
-                                    <option value="" className="text-gray-900">Elegir motivo…</option>
-                                    {motivos.map((m) => (
-                                      <option key={m.nombre} value={m.nombre} className="text-gray-900">
-                                        {m.nombre}{m.usos > 0 ? ` (${m.usos})` : ""}
-                                      </option>
-                                    ))}
-                                    <option value="__nuevo__" className="text-gray-900">➕ Crear motivo nuevo…</option>
-                                  </select>
-                                ) : (
-                                  <>
-                                    <input
-                                      type="text"
-                                      value={otrosNota[row.matching_key] ?? ""}
-                                      onChange={(e) => setOtrosNota((prev) => ({ ...prev, [row.matching_key]: e.target.value }))}
-                                      disabled={saving}
-                                      placeholder="Nombre del motivo nuevo"
-                                      autoFocus
-                                      className="w-full border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-brand-500/50"
-                                    />
-                                    <p className="text-[10px] text-gray-500">
-                                      Queda guardado como categoría y se podrá elegir después.
-                                    </p>
-                                    {motivos.length > 0 && (
-                                      <button
-                                        onClick={() => {
-                                          setMotivoNuevo((prev) => ({ ...prev, [row.matching_key]: false }));
-                                          setOtrosNota((prev) => ({ ...prev, [row.matching_key]: "" }));
-                                        }}
-                                        className="text-[11px] text-gray-500 hover:text-gray-700 underline"
-                                      >
-                                        Elegir uno existente
-                                      </button>
-                                    )}
-                                  </>
-                                )}
-                                <button
-                                  onClick={() => handleMarcar(row, "otros")}
-                                  disabled={saving}
-                                  className="w-full text-xs px-2 py-1.5 rounded-lg bg-slate-700 text-white hover:bg-slate-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                                >
-                                  {saving ? "Guardando..." : "Confirmar"}
-                                </button>
-                              </div>
-                            )}
-                          </>
-                        ) : (row.categoria === "matricula" || row.categoria === "cesantias" || row.categoria === "otros") ? (
-                          <button
-                            onClick={() => handleDesmarcar(row)}
-                            disabled={saving}
-                            className="text-xs px-2 py-1 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                          >
-                            Desmarcar
-                          </button>
-                        ) : (
-                          <span className="text-xs text-gray-400">Automático</span>
-                        )}
-                        {patternOffer && (
-                          <div className="animate-fade-in bg-amber-50/70 border border-amber-200/80 rounded-lg p-1.5 space-y-1">
-                            <p className="text-[11px] text-amber-800">¿Quitar también el patrón aprendido?</p>
-                            <div className="flex gap-1">
-                              <button
-                                onClick={() => handleRemovePattern(row.matching_key, patternOffer)}
-                                className="text-[11px] px-1.5 py-0.5 rounded bg-amber-600 text-white hover:bg-amber-700"
-                              >
-                                Sí
-                              </button>
-                              <button
-                                onClick={() => setRemovePatternOffer((prev) => { const n = { ...prev }; delete n[row.matching_key]; return n; })}
-                                className="text-[11px] px-1.5 py-0.5 rounded border border-gray-300 text-gray-600 hover:bg-gray-100"
-                              >
-                                No
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                        {marcaFila(row.matching_key)}
-                        {rowMessage[row.matching_key] && (
-                          <span className="text-[11px] text-green-700">{rowMessage[row.matching_key]}</span>
-                        )}
-                        {rowError[row.matching_key] && (
-                          <span className="text-[11px] text-red-600">{rowError[row.matching_key]}</span>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                  );
-                })
+      <div className="wrap">
+        <div className="page">
+          <div className="head">
+            <div>
+              <h1>Consolidado</h1>
+              <p className="lede">
+                Todos los pagos que entraron. Toca un documento o un correo para corregirlo.
+                {lastUpdate && <span className="hora num">Actualizado a las {lastUpdate.toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })}</span>}
+              </p>
+            </div>
+            <div className="dlw" ref={dropdownRef}>
+              <button className={`btn2 ${dlAbierto ? "activo" : ""}`} type="button" onClick={() => alternarDl()} aria-expanded={dlAbierto} disabled={loading || total === 0}>
+                <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 4v12m0 0 4-4m-4 4-4-4" /><path d="M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" /></svg>
+                Descargar
+                <svg className={`flecha ${dlAbierto && !dlCierra ? "gira" : ""}`} width="14" height="14" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="m6 9 6 6 6-6" /></svg>
+              </button>
+              {dlAbierto && (
+                <div className={`dlmenu ${dlCierra ? "cierra" : ""}`}>
+                  <button type="button" className="dlop" onClick={() => { alternarDl(); downloadExcel(); }}>Excel (.xlsx)</button>
+                  <button type="button" className="dlop" onClick={() => { alternarDl(); downloadCSV(); }}>CSV</button>
+                </div>
               )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Paginación */}
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between px-6 py-3 border-t border-black/[0.06] text-sm text-gray-600">
-            <span>Página {page} de {totalPages}</span>
-            <div className="flex gap-1">
-              <button onClick={() => handlePage(1)} disabled={page === 1}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">«</button>
-              <button onClick={() => handlePage(page - 1)} disabled={page === 1}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">‹</button>
-              {[...Array(Math.min(5, totalPages))].map((_, i) => {
-                const p = Math.max(1, Math.min(page - 2, totalPages - 4)) + i;
-                return (
-                  <button key={p} onClick={() => handlePage(p)}
-                    className={`min-w-7 h-7 px-2 rounded-full hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) ${p === page ? "bg-brand-600 text-white shadow-sm hover:bg-brand-600" : ""}`}>
-                    {p}
-                  </button>
-                );
-              })}
-              <button onClick={() => handlePage(page + 1)} disabled={page === totalPages}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">›</button>
-              <button onClick={() => handlePage(totalPages)} disabled={page === totalPages}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">»</button>
             </div>
           </div>
-        )}
+
+          <div className="barra">
+            <div className="seg" role="group" aria-label="Qué mostrar">
+              <button type="button" className={segmento === "todos" ? "on" : ""} onClick={() => { setSoloRevisar(false); if (categoria === "apartados") { setCategoria(""); setPage(1); } }}>
+                Todos {segmento === "todos" && <span className="n">{total.toLocaleString("es-CO")}</span>}
+              </button>
+              <button type="button" className={segmento === "revisar" ? "on" : ""} onClick={() => setSoloRevisar(true)} title="Alertas de la página que estás viendo">
+                Para revisar <span className={`n ${nRevisar ? "rojo" : ""}`}>{nRevisar}</span>
+              </button>
+              <button type="button" className={segmento === "apartados" ? "on" : ""} onClick={() => { setSoloRevisar(false); setCategoria("apartados"); setPage(1); }}>
+                Apartados {segmento === "apartados" && <span className="n">{total.toLocaleString("es-CO")}</span>}
+              </button>
+            </div>
+            <label className="buscar">
+              <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+              <span className="sr">Buscar</span>
+              <input type="search" placeholder="Documento, correo, código o VAL" value={search} onChange={(e) => setSearch(e.target.value)} />
+            </label>
+            <button className={`btn2 ${activos.length || panelAbierto ? "activo" : ""}`} type="button" onClick={() => alternarPanel()} aria-expanded={panelAbierto}>
+              <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M4 6h16M7 12h10M10 18h4" /></svg>
+              Filtros
+              {activos.length > 0 && <span className="cuenta">{activos.length}</span>}
+            </button>
+          </div>
+
+          {panelAbierto && (
+            <div className={`fpanel ${panelCierra ? "cierra" : ""}`}>
+              <div className="fg">
+                <span className="fl">Medio de pago</span>
+                <div className="chipsF">
+                  <button type="button" className={`chip ${!paymentMethod ? "on" : ""}`} onClick={() => { setPaymentMethod(""); setPage(1); }}>Todos</button>
+                  {methods.map((m) => (
+                    <button key={m.value} type="button" className={`chip ${paymentMethod === m.value ? "on" : ""}`} onClick={() => { setPaymentMethod(m.value); setPage(1); }}>{m.label}</button>
+                  ))}
+                </div>
+              </div>
+              <div className="fg">
+                <span className="fl">Categoría</span>
+                <div className="chipsF">
+                  <button type="button" className={`chip ${!categoria || categoria === "apartados" ? "on" : ""}`} onClick={() => { setCategoria(categoria === "apartados" ? "apartados" : ""); setPage(1); }}>Todas</button>
+                  {CATS.map(([v, n]) => (
+                    <button key={v} type="button" className={`chip ${categoria === v ? "on" : ""}`} onClick={() => { setCategoria(v); setPage(1); }}>{n}</button>
+                  ))}
+                  {motivos.map((m) => (
+                    <button key={m.nombre} type="button" className={`chip ${categoria === `otros:${m.nombre}` ? "on" : ""}`} onClick={() => { setCategoria(`otros:${m.nombre}`); setPage(1); }}>
+                      Otros: {m.nombre}{m.usos > 0 ? ` (${m.usos})` : ""}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="fg"><span className="fl">Fecha de pago</span>{rangoFechas(payFrom, payTo, setPayFrom, setPayTo)}</div>
+              <div className="fg"><span className="fl">Fecha de registro</span>{rangoFechas(regFrom, regTo, setRegFrom, setRegTo)}</div>
+              <div className="fpie">
+                {activos.length > 0 && <button className="limpiar" type="button" onClick={limpiar}>Limpiar filtros</button>}
+                <button className="btnP" type="button" onClick={() => alternarPanel()}>Ver {total.toLocaleString("es-CO")} pagos</button>
+              </div>
+            </div>
+          )}
+          {!panelAbierto && activos.length > 0 && (
+            <div className="activos">
+              {activos.map((a) => (
+                <button key={a.txt} type="button" className="act" onClick={a.quitar} aria-label={`Quitar ${a.txt}`}>{a.txt}{EQUIS}</button>
+              ))}
+              <button className="limpiar" type="button" onClick={limpiar}>Limpiar filtros</button>
+            </div>
+          )}
+
+          <AvisoError aviso={fetchError} onCerrar={() => setFetchError(null)} className="" />
+          {fetchNota && <p className="aviso-n">{fetchNota}</p>}
+
+          {/* Por qué los botones no responden: sin esto un botón apagado se lee como roto. */}
+          {(ocupado || nEnEspera > 0) && (
+            <div role="status" className="ocupadoB">
+              {ocupado && <span className="giraA" aria-hidden="true" />}
+              <span className="t">
+                {rowSaving !== null ? "Guardando… " : ocupado ? "Recalculando… " : ""}
+                {nEnEspera > 0
+                  ? `${nEnEspera === 1 ? "1 corrección en espera" : `${nEnEspera} correcciones en espera`}: se guardan solas, juntas, cuando termine.`
+                  : "Apartar y desmarcar se habilitan al terminar; lo que corrijas de documento o correo queda en espera."}
+              </span>
+              {nEnEspera > 0 && <button type="button" className="limpiar" onClick={() => setEnEspera({})}>Descartar</button>}
+            </div>
+          )}
+
+          {newRecords && (
+            <button type="button" className="nuevos" onClick={() => fetchData(1)}>
+              <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 5v14M5 12l7 7 7-7" /></svg>
+              Entraron pagos nuevos · ver
+            </button>
+          )}
+
+          <div className="tabla" ref={tableContainerRef}>
+            <div className="tr th">
+              <span>Registro</span><span>Documento</span><span>Pago</span><span>Código 1</span><span>Código 2</span><span>Correo</span><span>Programa</span><span>Teléfono</span><span className="r">Valor</span><span>Medio</span><span>Categoría</span><span className="acc">Acciones</span>
+            </div>
+            <div className="cuerpo">
+              {loading && data.length === 0 && Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="tr cargando"><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span className="acc" /></div>
+              ))}
+              {dias.map((d) => {
+                const suma = d.filas.reduce((a, r) => a + (Number(r.payment_amount) || 0), 0);
+                return (
+                  <Fragment key={d.iso}>
+                    <div className="dia">
+                      <b>{etiquetaDia(d.iso)}</b>
+                      <span className="num">{d.filas.length} {d.filas.length === 1 ? "pago" : "pagos"} · {fmtMonto(suma)}</span>
+                    </div>
+                    {d.filas.map((row) => {
+                      const mk = row.matching_key;
+                      const saving = rowSaving === mk;
+                      const isNormal = row.categoria === "normal";
+                      const manual = row.categoria === "matricula" || row.categoria === "cesantias" || row.categoria === "otros";
+                      const patternOffer = removePatternOffer[mk];
+                      const docValue = docEdits[mk] ?? row.identification;
+                      const docChanged = docValue.trim() !== "" && docValue.trim() !== row.identification;
+                      const correoValue = correoEdits[mk] ?? row.email ?? "";
+                      const correoChanged = correoValue.trim() !== "" && correoValue.trim() !== row.email;
+                      const editDoc = editando === `doc:${mk}`;
+                      const editCorreo = editando === `correo:${mk}`;
+                      const menuAbierto = menuApartar === mk && isNormal;
+                      const clase = row.alerta_posible_doble_cobro ? "doble" : row.alerta_documento_repetido ? "mdia" : mk?.endsWith("(duplicado)") ? "llave" : "";
+                      return (
+                        <Fragment key={row.id}>
+                          <div className={`tr fila ${clase}`}>
+                            <span className="num">{fmt(row.registration_date)}</span>
+                            <span>
+                              {enEspera[`doc:${mk}`] ? (
+                                <span className="espC" title="Se guarda sola cuando termine lo que está corriendo">En espera · {enEspera[`doc:${mk}`].valor}</span>
+                              ) : editDoc ? (
+                                <span className="enedicion">
+                                  <input aria-label="Documento" autoFocus value={docValue} disabled={saving}
+                                    onChange={(e) => setDocEdits((prev) => ({ ...prev, [mk]: e.target.value }))}
+                                    onKeyDown={(e) => { if (e.key === "Escape") soltarEdicion("doc", row); if (e.key === "Enter" && docChanged) { guardarOEsperar({ tipo: "doc", matchingKey: mk, valor: docValue.trim() }, row); setEditando(null); } }} />
+                                  {docChanged && (
+                                    <button className={`ok ${ocupado ? "esperar" : ""}`} type="button" disabled={saving}
+                                      title={ocupado ? "Dejar en espera: se guarda sola cuando termine lo que está corriendo" : "Guardar corrección de documento"}
+                                      onClick={() => { guardarOEsperar({ tipo: "doc", matchingKey: mk, valor: docValue.trim() }, row); setEditando(null); }}>{CHECK}</button>
+                                  )}
+                                </span>
+                              ) : (
+                                <button className="edit mono" type="button" onClick={() => editar("doc", row)} title="Corregir el documento de este pago">
+                                  <span className="trunc">{docValue || "—"}</span>{LAPIZ}
+                                </button>
+                              )}
+                              {row.alerta_posible_doble_cobro && <span className="doble-t" title="Mismo documento, mismo día y mismo monto">Posible doble cobro</span>}
+                              {!row.alerta_posible_doble_cobro && row.alerta_documento_repetido && <span className="dia-t" title="Este documento tiene más de un pago el mismo día">Varios pagos el mismo día</span>}
+                              {mk?.endsWith("(duplicado)") && <span className="llave-t" title="Bancolombia generó la misma llave para dos pagos el mismo día">Llave repetida del banco</span>}
+                              {!editDoc && (
+                                <DocumentHistoryHint estilo="chips" matchingKey={mk} documento={row.identification} correcciones={correcciones}
+                                  onSugerencia={(doc) => { setEditando(`doc:${mk}`); setDocEdits((prev) => ({ ...prev, [mk]: doc })); }} />
+                              )}
+                              {marcaFila(mk)}
+                            </span>
+                            <span className="num">{fmt(row.payment_date)}</span>
+                            <span className="mono trunc" title={row.transaction_code_1 ?? ""}>{fmt(row.transaction_code_1)}</span>
+                            <span className="mono trunc" title={row.transaction_code_2 ?? ""}>{fmt(row.transaction_code_2)}</span>
+                            <span>
+                              {enEspera[`correo:${mk}`] ? (
+                                <span className="espC" title="Se guarda solo cuando termine lo que está corriendo">En espera · {enEspera[`correo:${mk}`].valor}</span>
+                              ) : editCorreo ? (
+                                <span className="enedicion">
+                                  <input aria-label="Correo" autoFocus value={correoValue} disabled={saving}
+                                    onChange={(e) => setCorreoEdits((prev) => ({ ...prev, [mk]: e.target.value }))}
+                                    onKeyDown={(e) => { if (e.key === "Escape") soltarEdicion("correo", row); if (e.key === "Enter" && correoChanged) { guardarOEsperar({ tipo: "correo", matchingKey: mk, valor: correoValue.trim() }, row); setEditando(null); } }} />
+                                  {correoChanged && (
+                                    <button className={`ok ${ocupado ? "esperar" : ""}`} type="button" disabled={saving}
+                                      title={ocupado ? "Dejar en espera: se guarda solo cuando termine lo que está corriendo" : "Guardar corrección de correo"}
+                                      onClick={() => { guardarOEsperar({ tipo: "correo", matchingKey: mk, valor: correoValue.trim() }, row); setEditando(null); }}>{CHECK}</button>
+                                  )}
+                                </span>
+                              ) : (
+                                <button className="edit" type="button" onClick={() => editar("correo", row)} title="Corregir el correo de este pago (el documento no cambia)">
+                                  <span className="trunc">{correoValue || "—"}</span>{LAPIZ}
+                                </button>
+                              )}
+                            </span>
+                            <span className="mono trunc" title={row.program ?? ""}>{fmt(row.program)}</span>
+                            <span className="num">{fmt(row.phone)}</span>
+                            <span className="r">
+                              <span className="valor num">{fmtMonto(row.payment_amount)}</span>
+                              {row.payment_amount > PAGO_UNICO_THRESHOLD && isNormal && <span className="alto-t" title="Monto alto: posible pago único / matrícula, solo sugerencia">¿matrícula?</span>}
+                            </span>
+                            <span className="trunc" title={row.payment_method ?? ""}>{fmt(row.payment_method)}</span>
+                            <span><span className={`cat ${isNormal ? "" : "ap"}`}><i />{etiquetaCategoria(row.categoria, row.motivo)}</span></span>
+                            <span className="acc">
+                              {isNormal ? (
+                                <button className="apartar" type="button" onClick={() => alternarMenu(mk)} disabled={ocupado} title={ocupado ? "Espera a que termine lo que está corriendo" : undefined} aria-expanded={menuAbierto}>
+                                  Apartar<svg className={`flecha ${menuAbierto && !menuCierra ? "gira" : ""}`} width="12" height="12" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="m6 9 6 6 6-6" /></svg>
+                                </button>
+                              ) : manual ? (
+                                <button className="apartar" type="button" onClick={() => handleDesmarcar(row)} disabled={ocupado} title={ocupado ? "Espera a que termine lo que está corriendo" : undefined}>
+                                  {saving ? "Guardando…" : "Desmarcar"}
+                                </button>
+                              ) : (
+                                <span className="auto" title="Lo apartó el proceso solo; no se desmarca desde aquí">Automático</span>
+                              )}
+                            </span>
+                          </div>
+
+                          {menuAbierto && (
+                            <div className={`menuA ${menuCierra ? "cierra" : ""}`}>
+                              <div className="mfila">
+                                <b>Apartar como</b>
+                                <button type="button" className="chip" disabled={ocupado} onClick={() => handleMarcar(row, "matricula")}>Matrícula</button>
+                                <label className="unico" title="Matrícula pagada en un solo pago">
+                                  <input type="checkbox" checked={!!pagoUnicoChecked[mk]} onChange={(e) => setPagoUnicoChecked((prev) => ({ ...prev, [mk]: e.target.checked }))} />
+                                  pago único
+                                </label>
+                                <button type="button" className="chip" disabled={ocupado} onClick={() => handleMarcar(row, "cesantias")}>Cesantías</button>
+                                <button type="button" className={`chip ${otrosPanelOpen[mk] ? "on" : ""}`} onClick={() => setOtrosPanelOpen((prev) => ({ ...prev, [mk]: !prev[mk] }))}>Otros</button>
+                              </div>
+                              {otrosPanelOpen[mk] && (
+                                <div className="mfila motivos">
+                                  {/* 🔴 Se ELIGE de la lista; escribir es la excepción (Invariantes 2.11). */}
+                                  <b>Motivo</b>
+                                  {!motivoNuevo[mk] && motivos.map((m) => (
+                                    <button key={m.nombre} type="button" className={`chip ${otrosNota[mk] === m.nombre ? "on" : ""}`} onClick={() => setOtrosNota((prev) => ({ ...prev, [mk]: m.nombre }))}>
+                                      {m.nombre}{m.usos > 0 ? ` (${m.usos})` : ""}
+                                    </button>
+                                  ))}
+                                  <button type="button" className={`chip nuevo ${motivoNuevo[mk] ? "on" : ""}`}
+                                    onClick={() => { setMotivoNuevo((prev) => ({ ...prev, [mk]: !prev[mk] })); setOtrosNota((prev) => ({ ...prev, [mk]: "" })); }}>
+                                    {motivoNuevo[mk] ? "Elegir uno existente" : "+ Motivo nuevo"}
+                                  </button>
+                                  {motivoNuevo[mk] && (
+                                    <input className="nmot" autoFocus aria-label="Nombre del motivo nuevo" placeholder="Nombre del motivo nuevo" value={otrosNota[mk] ?? ""} onChange={(e) => setOtrosNota((prev) => ({ ...prev, [mk]: e.target.value }))} />
+                                  )}
+                                  <button type="button" className="conf2" disabled={ocupado} onClick={() => handleMarcar(row, "otros")}>{saving ? "Guardando…" : "Confirmar"}</button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {patternOffer && (
+                            <div className="nota patron" role="status">
+                              <span>Volvió al proceso normal. <b>¿Olvidar también lo aprendido?</b> El sistema reconoce cesantías por cómo vienen escritas; si esta fue un error, conviene que no la repita.</span>
+                              <button type="button" className="conf2" onClick={() => handleRemovePattern(mk, patternOffer)}>Sí, olvidarlo</button>
+                              <button type="button" className="chip" onClick={() => setRemovePatternOffer((prev) => { const n = { ...prev }; delete n[mk]; return n; })}>No</button>
+                            </div>
+                          )}
+                          {rowMessage[mk] && (
+                            <div className="nota" role="status">{CHECK}{rowMessage[mk]}</div>
+                          )}
+                          {rowError[mk] && (
+                            <div className="nota">
+                              <AvisoError aviso={rowError[mk]} onCerrar={() => setRowError((prev) => ({ ...prev, [mk]: null }))} className="w-full max-w-xl" />
+                            </div>
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </Fragment>
+                );
+              })}
+              {!loading && visibles.length === 0 && (
+                <p className="vacio">{soloRevisar ? "Ningún pago de esta página tiene alertas." : "Ningún pago coincide con lo que buscas."}</p>
+              )}
+            </div>
+          </div>
+
+          <div className="pie2">
+            <span className="num">
+              <b>{total.toLocaleString("es-CO")}</b> pagos encontrados · página {page} de {Math.max(totalPages, 1)}
+              {soloRevisar && " · mostrando solo los de esta página con alertas"}
+            </span>
+            <div className="pager" role="group" aria-label="Páginas">
+              <button type="button" onClick={() => handlePage(1)} disabled={page === 1} aria-label="Primera página">«</button>
+              <button type="button" onClick={() => handlePage(page - 1)} disabled={page === 1} aria-label="Página anterior">‹</button>
+              {paginas.map((n) => (
+                <button key={n} type="button" className={n === page ? "on" : ""} onClick={() => handlePage(n)}>{n}</button>
+              ))}
+              <button type="button" onClick={() => handlePage(page + 1)} disabled={page >= totalPages} aria-label="Página siguiente">›</button>
+              <button type="button" onClick={() => handlePage(totalPages)} disabled={page >= totalPages} aria-label="Última página">»</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

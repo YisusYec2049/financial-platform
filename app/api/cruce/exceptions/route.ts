@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { sanitizeSearch } from "@/lib/search";
 
 export async function GET(req: NextRequest) {
@@ -22,6 +23,31 @@ export async function GET(req: NextRequest) {
   const offset          = (page - 1) * pageSize;
 
   const supabase = createAdminClient();
+
+  // Los números de la bandeja (rediseño, «Identificación»): cuántos hay en cada
+  // carpeta, SIN los filtros de la pantalla — la bandeja dice cuánto trabajo hay,
+  // no cuánto coincide con lo que se busca. Misma condición base que la lista, y el
+  // filtro por motivo igual al de abajo, así cada número es el total que sale al
+  // entrar a esa carpeta sin filtros.
+  if (searchParams.get("solo_conteos") === "1") {
+    const baseConteo = () => supabase
+      .from("cruce_cartera")
+      .select("matching_key", { count: "exact", head: true })
+      .or("estado_cruce.eq.pendiente,estado_cruce.eq.no_identificable")
+      .not("excepcion_motivo", "is", null);
+    const MOTIVOS = ["sin_cruce", "cruce_ambiguo", "cruce_discrepante", "sin_identificar_pagador", "cruce_unico", "pendiente_asignar_incp"];
+    const respuestas = await Promise.all([
+      baseConteo(),
+      baseConteo().eq("estado_cruce", "no_identificable"),
+      ...MOTIVOS.map((m) => baseConteo().eq("excepcion_motivo", m)),
+    ]);
+    const fallo = respuestas.find((r) => r.error);
+    if (fallo?.error) return errorDeBase(fallo.error, { ruta: "/api/cruce/exceptions", user, lectura: true, datos: { conteos: true } });
+    const conteos: Record<string, number> = { "": respuestas[0].count ?? 0, no_identificable: respuestas[1].count ?? 0 };
+    MOTIVOS.forEach((m, i) => { conteos[m] = respuestas[i + 2].count ?? 0; });
+    return NextResponse.json({ conteos });
+  }
+
   let query = supabase
     .from("cruce_cartera")
     .select("*", { count: "exact" })
@@ -71,7 +97,7 @@ export async function GET(req: NextRequest) {
 
   const { data, error, count } = await query;
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "/api/cruce/exceptions", user, lectura: true });
 
   logAudit({
     user_email: user.email ?? "unknown",
@@ -97,7 +123,7 @@ export async function PATCH(req: NextRequest) {
   const ci              = typeof body?.ci === "string" ? body.ci : null;
 
   if (!matchingKey) {
-    return NextResponse.json({ error: "matching_key es requerido" }, { status: 400 });
+    return rechazo("Falta el pago", { ruta: "/api/cruce/exceptions", user }, { status: 400, hacer: "Recarga la página y vuelve a intentarlo." });
   }
 
   const now = new Date().toISOString();
@@ -117,7 +143,7 @@ export async function PATCH(req: NextRequest) {
     .eq("matching_key", matchingKey)
     .select("matching_key");
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "/api/cruce/exceptions", user, datos: { matching_key: matchingKey } });
 
   logAudit({
     user_email: user.email ?? "unknown",

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 import { sanitizeSearch } from "@/lib/search";
 import { parseFiltroDiferencia, OR_LE_FALTA_PLATA } from "@/lib/carteraDiferencia";
@@ -153,7 +154,7 @@ export async function POST(req: NextRequest) {
   for (let from = 0; from < MAX_ROWS; from += BATCH) {
     const batchSize = Math.min(BATCH, MAX_ROWS - from);
     const { data, error } = await construirConsulta().range(from, from + batchSize - 1);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return errorDeBase(error, { ruta: "cartera-preventiva/cerrar-dia", user });
     if (!data || data.length === 0) break;
     filas.push(...(data as Fila[]));
     if (data.length < batchSize) break;

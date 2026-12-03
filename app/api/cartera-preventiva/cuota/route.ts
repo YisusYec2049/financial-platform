@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // "Agregar cuota" (spec 23/07 §1) — a veces una cuota que debería estar en la
@@ -30,13 +31,13 @@ function excelSerial(fecha: string): number | null {
 // contra la que el pipeline calcula el INCP de cada pago, así que elegir de ahí
 // garantiza que la cuota "escuche" al pago.
 export async function GET(req: NextRequest) {
-  const { response } = await requireAuth(req);
+  const { user, response } = await requireAuth(req);
   if (response) return response;
 
   const { searchParams } = new URL(req.url);
   const documento = searchParams.get("documento")?.trim().slice(0, 50) || "";
   if (!documento) {
-    return NextResponse.json({ error: "documento es requerido" }, { status: 400 });
+    return rechazo("documento es requerido", { ruta: "cartera-preventiva/cuota", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -54,8 +55,8 @@ export async function GET(req: NextRequest) {
       .limit(100),
   ]);
 
-  if (enCartera.error) return NextResponse.json({ error: enCartera.error.message }, { status: 500 });
-  if (enExcel.error)   return NextResponse.json({ error: enExcel.error.message }, { status: 500 });
+  if (enCartera.error) return errorDeBase(enCartera.error, { ruta: "cartera-preventiva/cuota", user });
+  if (enExcel.error)   return errorDeBase(enExcel.error, { ruta: "cartera-preventiva/cuota", user });
 
   const filas = enCartera.data || [];
   const inscripciones = new Set<string>();
@@ -90,15 +91,15 @@ export async function POST(req: NextRequest) {
   const fechaVencimiento = typeof body?.fecha_vencimiento === "string" ? body.fecha_vencimiento.trim() : "";
   const valorCuota       = Number(body?.valor_cuota);
 
-  if (!inscrip)          return NextResponse.json({ error: "La inscripción (INCP) es requerida" }, { status: 400 });
-  if (!cruceAccess)      return NextResponse.json({ error: "El documento es requerido" }, { status: 400 });
+  if (!inscrip)          return rechazo("La inscripción (INCP) es requerida", { ruta: "cartera-preventiva/cuota", user }, { status: 400 });
+  if (!cruceAccess)      return rechazo("El documento es requerido", { ruta: "cartera-preventiva/cuota", user }, { status: 400 });
 
   const serial = excelSerial(fechaVencimiento);
-  if (serial === null)   return NextResponse.json({ error: "La fecha de vencimiento no es válida" }, { status: 400 });
+  if (serial === null)   return rechazo("La fecha de vencimiento no es válida", { ruta: "cartera-preventiva/cuota", user }, { status: 400 });
 
   // Validación 2: sin valor la cascada de cobro la ignora en silencio.
   if (!Number.isFinite(valorCuota) || valorCuota <= 0) {
-    return NextResponse.json({ error: "El valor de la cuota debe ser mayor que cero" }, { status: 400 });
+    return rechazo("El valor de la cuota debe ser mayor que cero", { ruta: "cartera-preventiva/cuota", user }, { status: 400 });
   }
 
   const llave = `${inscrip}${serial}`;
@@ -119,7 +120,7 @@ export async function POST(req: NextRequest) {
     .order("llave", { ascending: true })
     .limit(1000);
 
-  if (dupErr) return NextResponse.json({ error: dupErr.message }, { status: 500 });
+  if (dupErr) return errorDeBase(dupErr, { ruta: "cartera-preventiva/cuota", user });
   const filasInscrip = deLaInscripcion || [];
 
   // Validación 1: se pregunta por la FECHA, no por la llave. La llave se congela al
@@ -187,7 +188,7 @@ export async function POST(req: NextRequest) {
   };
 
   const { error } = await supabase.from("cartera_preventiva").insert(fila);
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "cartera-preventiva/cuota", user });
 
   logAudit({
     user_email: user.email ?? "unknown",

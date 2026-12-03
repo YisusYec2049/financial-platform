@@ -9,6 +9,13 @@ type Props = {
   correcciones: CorreccionDoc[];
   /** Rellena el campo de documento con el número sugerido. Sin esto, el aviso B no es clicable. */
   onSugerencia?: (documento: string) => void;
+  /**
+   * `chips` = rediseño: en la fila van señales cortas y enteras (Guía de Diseño,
+   * Identificación 2/12) — *Sugerido: número* (se aprieta y llena la casilla, no
+   * guarda) y *Ya se corrigió antes* (el detalle en el título). Las clases `chipS` y
+   * `chipG` las pone la hoja de la pantalla.
+   */
+  estilo?: "chips";
 };
 
 function fmtCuando(c: CorreccionDoc): string {
@@ -34,7 +41,7 @@ function fmtCuando(c: CorreccionDoc): string {
  *
  * Nunca se aplica solo, y si no hay nada que mostrar no se muestra nada.
  */
-export default function DocumentHistoryHint({ matchingKey, documento, correcciones, onSugerencia }: Props) {
+export default function DocumentHistoryHint({ matchingKey, documento, correcciones, onSugerencia, estilo }: Props) {
   const doc = (documento || "").trim();
 
   const { estePago, otrosPagos } = useMemo(() => {
@@ -46,6 +53,26 @@ export default function DocumentHistoryHint({ matchingKey, documento, correccion
   }, [correcciones, matchingKey, doc]);
 
   if (estePago.length === 0 && otrosPagos.length === 0) return null;
+
+  if (estilo === "chips") {
+    const sugeridos = [...new Set(otrosPagos.map((c) => c.documento_corregido))];
+    return (
+      <>
+        {sugeridos.map((d) => onSugerencia ? (
+          <button key={d} type="button" className="chipS" onClick={() => onSugerencia(d)} title="Se corrigió así en otro pago. Lo escribe en la casilla; se guarda con el ✓.">
+            Sugerido: <span className="mono">{d}</span>
+          </button>
+        ) : (
+          <span key={d} className="chipS">Sugerido: <span className="mono">{d}</span></span>
+        ))}
+        {estePago.length > 0 && (
+          <span className="chipG" title={estePago.map((c) => `${c.documento_original} → ${c.documento_corregido} · ${fmtCuando(c)}`).join("\n")}>
+            Ya se corrigió antes
+          </span>
+        )}
+      </>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-1 max-w-[16rem]">

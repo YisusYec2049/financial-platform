@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Plataforma Financiera",
+  title: "Cruce de Cartera",
   description: "Plataforma financiera de pagos consolidados",
 };
 

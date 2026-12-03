@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase } from "@/lib/errores";
 import { sanitizeSearch } from "@/lib/search";
 
 export async function GET(req: NextRequest) {
@@ -65,7 +66,7 @@ export async function GET(req: NextRequest) {
     if (regTo)   query = query.lte("registration_date", regTo);
 
     const { data, error } = await query;
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return errorDeBase(error, { ruta: "/api/cruce/exceptions/download", user, lectura: true });
     if (!data || data.length === 0) break;
 
     allData = allData.concat(data);

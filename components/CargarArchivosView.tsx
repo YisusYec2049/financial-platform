@@ -1,7 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
+import "@/styles/rediseno/cargar.css";
+import AvisoError from "@/components/AvisoError";
+import { avisoDe, errorDeRespuesta, type Aviso } from "@/lib/aviso";
 import {
   BUCKET,
   ETIQUETA_FUENTE,
@@ -124,8 +128,7 @@ interface Procesado {
  */
 const SALIDA_CRUCE_ILEGIBLE = 3;
 
-const PANEL =
-  "bg-white rounded-2xl border border-black/[0.06] shadow-[0_1px_1px_rgba(0,0,0,0.03),0_8px_20px_-12px_rgba(0,0,0,0.15)]";
+
 
 function fmtTamano(b: number | null): string {
   if (b == null) return "—";
@@ -196,48 +199,7 @@ const esRojo = (r: Revision | undefined): boolean =>
  * archivos que ya estaban ahí no tienen veredicto (§4.4 — se revisa una sola
  * vez, al subir).
  */
-function colorTarjeta(r: Revision | undefined): string {
-  if (esRojo(r)) return "bg-red-50 border-red-200 text-red-900";
-  if (r?.estado === "ok") return "bg-emerald-50/70 border-emerald-200/70 text-emerald-900";
-  return "bg-gray-50 border-gray-200 text-gray-700";
-}
 
-/**
- * El color de la tarjeta se lava **de un estado al otro**, no salta.
- *
- * ⚠️ Van `transition-colors` y no `transition-all`: lo único que cambia es el
- * color. Animar todo le agregaría movimiento a una fila que **no se mueve de
- * lugar** —el archivo sigue donde lo soltaron— y eso es justo lo que se pidió
- * evitar: sin parpadeos y sin saltos.
- */
-const LAVADO_DE_COLOR = "transition-colors duration-[420ms] ease-out";
-
-/**
- * El renglón del veredicto, con su propia entrada suave.
- *
- * 🔴 **Se usa SIEMPRE con `key={revision.estado}`** (ver los dos sitios que lo
- * llaman), y eso no es decoración: `animate-fade-in` es una animación CSS y solo
- * corre **al montar**, así que sin cambiar la `key` el texto pasaría de
- * "Revisando…" a "Listo · 11.089 filas" de golpe mientras el fondo se lava
- * despacio. Con la `key`, React remonta el renglón y el texto nuevo entra con él.
- */
-function LineaRevision({ r }: { r: Revision }) {
-  const enCurso = r.estado === "revisando";
-  return (
-    <p className={`animate-fade-in ${esRojo(r) ? "font-medium" : "opacity-80"}`}>
-      {/* ⚠️ El latido va en un `<span>` adentro, no en el `<p>`: las dos clases
-          escriben la propiedad `animation`, así que juntas una anula a la otra y
-          se perdería la entrada suave. */}
-      <span className={enCurso ? "animate-pulse" : undefined}>{textoRevision(r)}</span>
-    </p>
-  );
-}
-
-/**
- * SHA-256 del contenido, igual que `utils/registro.py:huella()` del pipeline.
- * `crypto.subtle` ya viene en el navegador; no hace falta ninguna dependencia.
- * Verificado el 2026-09-06 que da lo mismo que `sha256sum`.
- */
 async function huellaDe(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const hash = await crypto.subtle.digest("SHA-256", buf);
@@ -257,6 +219,26 @@ async function huellaDe(file: File): Promise<string> {
    componente nuevo en cada render, y React remontaría las 13 cajas cada vez que
    cambia cualquier cosa — perdiendo el resaltado del arrastre y el input.
    ──────────────────────────────────────────────────────────────────────────── */
+
+const ICO_CRUCE = (
+  <>
+    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M9 14h6M9 17h4" />
+  </>
+);
+const ICO_BANCO = (
+  <>
+    <path d="M3 10h18" /><path d="M5 10v8M10 10v8M14 10v8M19 10v8" /><path d="M3 21h18" /><path d="m12 3 9 5H3z" />
+  </>
+);
+
+/** El color de la línea de detalle de un archivo, según su veredicto. */
+function claseDetalle(r: Revision | null | undefined): string {
+  if (!r) return "";
+  if (esRojo(r)) return "mal";
+  if (r.estado === "revisando") return "late";
+  if (r.estado === "ok") return "ok";
+  return "";
+}
 
 function Caja({
   fuente,
@@ -286,152 +268,109 @@ function Caja({
 }) {
   const [sobre, setSobre] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const esCruce = FUENTES_CRUCE.some((f) => f.value === fuente.value);
+  const icono = esCruce ? ICO_CRUCE : ICO_BANCO;
+
+  // El estado de la caja sale del peor de sus archivos: rojo > aviso sin confirmar >
+  // revisándose > listo para subir > esperando en la bandeja.
+  const revs = [...enCaja.map((p) => p.revision ?? undefined), ...esperando.map((a) => revisiones[a.ruta])];
+  const sinConfirmar = enCaja.some((p) => (p.avisoCuenta && !p.confirmadoCuenta) || (p.repetido && !p.confirmadoRepetido));
+  const estado = revs.some(esRojo) ? "mal"
+    : sinConfirmar ? "avisa"
+    : revs.some((r) => r?.estado === "revisando") ? "revisa"
+    : enCaja.length ? "lista"
+    : esperando.length ? "entrada" : "";
+  const vacia = !enCaja.length && !esperando.length;
 
   return (
-    <div className="border border-black/[0.07] rounded-xl bg-white overflow-hidden flex flex-col">
-      <div className="px-3 pt-2.5 pb-1.5">
-        {/* Solo el nombre. Sin ejemplo de archivo debajo — ver la nota de
-            `FUENTES` en lib/fuentes.ts. */}
-        <h3 className="text-[13px] font-semibold text-gray-900 leading-tight">{fuente.label}</h3>
-        {nota && <p className="text-[10px] text-brand-700 mt-0.5 leading-snug">{nota}</p>}
-      </div>
-
-      {/* `flex-1`: con la nota del par, las cajas de PayU son más altas que las
-          demás. Sin esto la zona de arrastre queda a distinta altura en cada
-          columna y la cuadrícula se ve desalineada. */}
-      <div
-        onDragOver={(e) => { e.preventDefault(); setSobre(true); }}
-        onDragLeave={() => setSobre(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setSobre(false);
-          onSoltar(e.dataTransfer.files, fuente.value);
+    <div
+      className={`caja ${estado} ${sobre ? "sobre" : ""}`}
+      onDragOver={(e) => { e.preventDefault(); setSobre(true); }}
+      onDragLeave={() => setSobre(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setSobre(false);
+        onSoltar(e.dataTransfer.files, fuente.value);
+      }}
+    >
+      {/* Toda la caja se aprieta para elegir el archivo (Fitts): el botón la cubre. */}
+      <button className="tocar" type="button" onClick={() => inputRef.current?.click()} aria-label={`Elegir un archivo para ${fuente.label}`}>
+        Elegir archivo
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files) onSoltar(e.target.files, fuente.value);
+          e.target.value = "";
         }}
-        onClick={() => inputRef.current?.click()}
-        className={`mx-3 mb-3 flex-1 flex flex-col items-center justify-center cursor-pointer rounded-lg border-2 border-dashed px-2 py-3.5 text-center transition-colors duration-200 ${
-          sobre ? "border-brand-400 bg-brand-50/60" : "border-gray-200 hover:border-brand-300 hover:bg-gray-50/70"
-        }`}
-      >
-        <svg className="w-4 h-4 text-gray-400 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M12 16V4m0 0L8 8m4-4l4 4M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2" />
-        </svg>
-        <p className="text-[10px] text-gray-500 leading-tight">Arrastrá el archivo acá</p>
-        <input
-          ref={inputRef}
-          type="file"
-          multiple
-          className="hidden"
-          onChange={(e) => {
-            if (e.target.files) onSoltar(e.target.files, fuente.value);
-            e.target.value = "";
-          }}
-        />
-      </div>
+      />
+      <span className="ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{icono}</svg></span>
+      <svg className="agua" width="120" height="120" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.1} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{icono}</svg>
+      <span className="t">{fuente.label}</span>
+      {vacia && <span className="vacio">Suelta el archivo aquí</span>}
+      {nota && <span className="par">{nota}</span>}
 
-      {(enCaja.length > 0 || esperando.length > 0) && (
-        <div className="px-3.5 pb-3 space-y-2">
+      {!vacia && (
+        <div className="archs">
           {/* Lo que se acaba de soltar y todavía no se sube */}
-          {enCaja.map((p) => (
-            /* La tarjeta se pinta con el veredicto del archivo **desde que se
-               suelta**, sin esperar a que nadie apriete nada. Entra con una
-               entrada suave (`animate-fade-in`, una sola vez al soltarlo) y
-               después solo se lava de color. */
-            <div
-              key={p.id}
-              className={`text-[11px] rounded-lg border px-2.5 py-2 space-y-1.5 animate-fade-in ${LAVADO_DE_COLOR} ${colorTarjeta(
-                p.revision ?? undefined
-              )}`}
-            >
-              <div className="flex items-start gap-2">
-                <span className="break-all flex-1">{p.file.name}</span>
-                <span className="opacity-70 whitespace-nowrap">{fmtTamano(p.file.size)}</span>
-                <button
-                  onClick={() => onQuitarPreparado(p.id)}
-                  disabled={p.estado === "subiendo"}
-                  title="Quitar de la lista"
-                  className="opacity-70 transition-opacity duration-200 hover:text-red-600 hover:opacity-100 disabled:opacity-40"
-                >
-                  ✕
-                </button>
+          {enCaja.map((p) => {
+            const detalle = p.estado === "subiendo" ? "Subiendo…"
+              : p.estado === "error" ? p.error
+              : p.revision ? textoRevision(p.revision)
+              : `Listo para subir · ${fmtTamano(p.file.size)}`;
+            const clase = p.estado === "error" ? "mal" : p.estado === "subiendo" ? "late" : claseDetalle(p.revision);
+            return (
+              <div key={p.id} className="archs">
+                <span className="arch">
+                  <span className="f" title={p.file.name}>{p.file.name}</span>
+                  <span className={`s ${clase}`}>{detalle}</span>
+                  <button className="x" type="button" onClick={() => onQuitarPreparado(p.id)} disabled={p.estado === "subiendo"} title="Quitar de la caja" aria-label={`Quitar ${p.file.name}`}>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                  </button>
+                </span>
+                {p.avisoCuenta && (
+                  <label className="conf">
+                    <input type="checkbox" checked={p.confirmadoCuenta} onChange={(e) => onEditarPreparado(p.id, { confirmadoCuenta: e.target.checked })} />
+                    <span>{p.avisoCuenta} Sí, va aquí.</span>
+                  </label>
+                )}
+                {p.repetido && (
+                  <label className="conf">
+                    <input type="checkbox" checked={p.confirmadoRepetido} onChange={(e) => onEditarPreparado(p.id, { confirmadoRepetido: e.target.checked })} />
+                    <span>
+                      Ya se procesó el {fmtFecha(p.repetido.procesado_at)}
+                      {p.repetido.pagos_nuevos != null && ` y dejó ${p.repetido.pagos_nuevos} pago(s)`}. Subirlo de nuevo igual.
+                    </span>
+                  </label>
+                )}
               </div>
+            );
+          })}
 
-              {p.revision && <LineaRevision key={p.revision.estado} r={p.revision} />}
-
-              {p.avisoCuenta && (
-                <div className="bg-amber-50 border border-amber-200/80 rounded px-2 py-1.5 space-y-1">
-                  <p className="text-amber-900">{p.avisoCuenta}</p>
-                  <label className="flex items-center gap-1.5 text-amber-900 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={p.confirmadoCuenta}
-                      onChange={(e) => onEditarPreparado(p.id, { confirmadoCuenta: e.target.checked })}
-                      className="rounded"
-                    />
-                    Sí, va acá
-                  </label>
-                </div>
-              )}
-
-              {p.repetido && (
-                <div className="bg-amber-50 border border-amber-200/80 rounded px-2 py-1.5 space-y-1">
-                  <p className="text-amber-900">
-                    Ya se procesó el {fmtFecha(p.repetido.procesado_at)}
-                    {p.repetido.pagos_nuevos != null && ` y dejó ${p.repetido.pagos_nuevos} pago(s)`}.
-                  </p>
-                  <label className="flex items-center gap-1.5 text-amber-900 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={p.confirmadoRepetido}
-                      onChange={(e) => onEditarPreparado(p.id, { confirmadoRepetido: e.target.checked })}
-                      className="rounded"
-                    />
-                    Subirlo de nuevo igual
-                  </label>
-                </div>
-              )}
-
-              {p.estado === "subiendo" && (
-                <p className="opacity-70 animate-pulse">Subiendo…</p>
-              )}
-              {p.estado === "error" && <p className="text-red-600 animate-fade-in">{p.error}</p>}
-            </div>
-          ))}
-
-          {/* Lo que ya está en la entrada esperando la próxima corrida */}
+          {/* Lo que ya está en la entrada esperando la próxima corrida. 🔴 El rojo
+              AVISA, no bloquea: se reemplaza con la ✕. El freno del pipeline ya
+              protege la plata. */}
           {esperando.map((a) => {
             const rev = revisiones[a.ruta];
+            const base = `Esperando a procesarse${a.lote ? ` · lote ${a.lote}` : ""} · ${fmtTamano(a.tamano)}`;
             return (
-              <div
-                key={a.ruta}
-                className={`text-[11px] rounded-lg border px-2.5 py-2 space-y-1 animate-fade-in ${LAVADO_DE_COLOR} ${colorTarjeta(
-                  rev
-                )}`}
-              >
-                <div className="flex items-start gap-2">
-                  <span className="break-all flex-1">
-                    {a.nombre}
-                    <span className="opacity-70"> · esperando</span>
-                    {a.lote && <span className="opacity-70"> · lote {a.lote}</span>}
-                  </span>
-                  <span className="opacity-70 whitespace-nowrap">{fmtTamano(a.tamano)}</span>
-                  <button
-                    onClick={() => onQuitarDeposito(a.ruta)}
-                    disabled={quitando === a.ruta || corriendo}
-                    title={corriendo ? "Hay una corrida en curso" : "Quitar del depósito antes de procesarlo"}
-                    className="opacity-70 transition-opacity duration-200 hover:text-red-600 hover:opacity-100 disabled:opacity-40"
-                  >
-                    ✕
-                  </button>
-                </div>
-
-                {/* El veredicto, debajo del nombre. 🔴 El rojo AVISA, no
-                    bloquea: el archivo se queda en su caja y se reemplaza con
-                    el ✕ de arriba. El freno del pipeline ya protege la plata,
-                    así que un bloqueo acá no agrega seguridad — solo quita
-                    salidas, y un semáforo que además prohibe es uno que el área
-                    va a querer esquivar el día que se equivoque. */}
-                {rev && <LineaRevision key={rev.estado} r={rev} />}
-              </div>
+              <span key={a.ruta} className="arch">
+                <span className="f" title={a.nombre}>{a.nombre}</span>
+                <span className={`s ${rev ? claseDetalle(rev) : "ok"}`}>{rev && rev.estado !== "ok" ? textoRevision(rev) : base}</span>
+                <button
+                  className="x"
+                  type="button"
+                  onClick={() => onQuitarDeposito(a.ruta)}
+                  disabled={quitando !== null || corriendo}
+                  title={corriendo ? "Hay una corrida en curso" : "Quitar de la bandeja antes de procesarlo"}
+                  aria-label={`Quitar ${a.nombre}`}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                </button>
+              </span>
             );
           })}
         </div>
@@ -449,7 +388,7 @@ export default function CargarArchivosView() {
   const [leyendo, setLeyendo] = useState(false);
   const [subiendo, setSubiendo] = useState(false);
   const [mensaje, setMensaje] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<Aviso | null>(null);
 
   const [pendientes, setPendientes] = useState<ArchivoPendiente[]>([]);
   const [quitando, setQuitando] = useState<string | null>(null);
@@ -464,8 +403,12 @@ export default function CargarArchivosView() {
   const [resultadoCorrida, setResultadoCorrida] = useState("");
   /** El mensaje de arriba es de una corrida que falló o se frenó: va en rojo. */
   const [corridaFallo, setCorridaFallo] = useState(false);
+  /** Al terminar bien: ✓ Listo un segundo, y después el paso siguiente (Mirar en el consolidado). */
+  const [fase, setFase] = useState<"nada" | "listo" | "terminado">("nada");
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  /** Hay una corrida pedida o en marcha: frena el doble clic antes de que se pinte el botón apagado. */
+  const enCursoRef = useRef(false);
   const corridaDesdeRef = useRef<number>(0);
 
   /* ── Datos del servidor ─────────────────────────────────────────────────── */
@@ -474,10 +417,10 @@ export default function CargarArchivosView() {
     try {
       const res = await fetch("/api/archivos/pendientes");
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "No se pudo leer el depósito");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo leer el depósito");
       setPendientes(json.archivos ?? []);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Error al leer el depósito");
+      setError(avisoDe(e));
     }
   }, []);
 
@@ -542,14 +485,25 @@ export default function CargarArchivosView() {
       estado?.status === "error" || (estado?.exit_code != null && estado.exit_code !== 0);
     if (fallo) {
       setCorridaFallo(true);
-      setResultadoCorrida(
-        estado?.exit_code === SALIDA_CRUCE_ILEGIBLE
-          ? "No se procesó ningún pago: hay un archivo de cruce que no se pudo leer. Corregilo y volvé a procesar."
-          : "La corrida falló. Revisá el detalle o avisá a soporte."
-      );
+      setResultadoCorrida("");
+      setError(estado?.exit_code === SALIDA_CRUCE_ILEGIBLE
+        ? {
+            origen: "archivo", titulo: "La corrida se frenó: un archivo de cruce no se pudo leer",
+            que: "No se procesó ningún pago. Los archivos siguen en la bandeja.",
+            hacer: "Mira la lista de abajo: el archivo en rojo dice por qué. Quítalo, sube el correcto y vuelve a procesar.",
+            guardado: false,
+          }
+        : {
+            origen: "servidor", titulo: "La corrida terminó con errores",
+            que: "Puede que parte de los archivos no se haya procesado.",
+            hacer: `Revisa la lista de abajo. Si no hay nada en rojo, avisa con una captura (salida ${estado?.exit_code ?? "?"}).`,
+            guardado: null,
+          });
       return;
     }
     setCorridaFallo(false);
+    setFase("listo");
+    setTimeout(() => setFase("terminado"), 1000);
 
     // Cuántos pagos nuevos dejó cada archivo de ESTA corrida. Sale de
     // `archivos_procesados`, que llena el pipeline.
@@ -575,18 +529,37 @@ export default function CargarArchivosView() {
     }
   }, [stopPolling, fetchPendientes, fetchProcesados]);
 
+  // 🔴 Una consulta fallida ya NO suelta el botón (igual que «Actualizar cruce», 2/12/2026):
+  // antes un tropiezo de red lo dejaba listo para apretar con la corrida en marcha.
+  // Tolera tres seguidos, avisa sin soltarlo y sigue preguntando hasta el tope.
+  const fallosRef = useRef(0);
   const startPolling = useCallback(() => {
     stopPolling();
+    fallosRef.current = 0;
+    const inicio = Date.now();
     // El estado se consulta con el endpoint que ya existe: es el mismo carril.
     pollRef.current = setInterval(async () => {
+      if (Date.now() - inicio > 15 * 60 * 1000) {
+        stopPolling();
+        setCorriendo(false);
+        enCursoRef.current = false;
+        return;
+      }
       try {
         const res = await fetch("/api/cruce/trigger/status");
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Error al consultar el estado");
-        if (json.status !== "running") alTerminar(json);
+        if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo consultar el estado");
+        if (fallosRef.current >= 3) setError(null);
+        fallosRef.current = 0;
+        if (json.status !== "running") { enCursoRef.current = false; alTerminar(json); }
       } catch {
-        stopPolling();
-        setCorriendo(false);
+        fallosRef.current += 1;
+        if (fallosRef.current === 3) setError({
+          origen: "conexion", titulo: "Perdimos el seguimiento de la corrida",
+          que: "La corrida sí arrancó y puede seguir en marcha. Lo que se cortó fue la conexión para saber cuándo termina.",
+          hacer: "No vuelvas a apretar. La pantalla sigue preguntando sola; si en unos minutos no cambia, recarga la página.",
+          guardado: true,
+        });
       }
     }, 5000);
   }, [stopPolling, alTerminar]);
@@ -603,6 +576,7 @@ export default function CargarArchivosView() {
         const res = await fetch("/api/cruce/trigger/status");
         const json = await res.json();
         if (vivo && json.status === "running") {
+          enCursoRef.current = true;
           corridaDesdeRef.current = Date.now();
           setCorriendo(true);
           startPolling();
@@ -617,9 +591,13 @@ export default function CargarArchivosView() {
   }, []);
 
   const handleProcesar = async () => {
+    // El ref frena el doble clic antes de que se pinte el botón apagado.
+    if (enCursoRef.current) return;
+    enCursoRef.current = true;
     setResultadoCorrida("");
     setCorridaFallo(false);
-    setError("");
+    setFase("nada");
+    setError(null);
     setCorriendo(true);
     corridaDesdeRef.current = Date.now();
     try {
@@ -627,12 +605,13 @@ export default function CargarArchivosView() {
       if (estado.status !== "running") {
         const res = await fetch("/api/archivos/trigger", { method: "POST" });
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "No se pudo iniciar el procesamiento");
+        if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo iniciar el procesamiento");
       }
       startPolling();
     } catch (e) {
+      enCursoRef.current = false;
       setCorriendo(false);
-      setError(e instanceof Error ? e.message : "Error inesperado");
+      setError(avisoDe(e));
     }
   };
 
@@ -746,7 +725,7 @@ export default function CargarArchivosView() {
     const lista = Array.from(files);
     if (!lista.length) return;
 
-    setError("");
+    setError(null);
     setMensaje("");
     setLeyendo(true);
 
@@ -861,7 +840,7 @@ export default function CargarArchivosView() {
   const handleSubir = async () => {
     if (!subibles.length) return;
     setSubiendo(true);
-    setError("");
+    setError(null);
     setMensaje("");
 
     const lotes = lotesDePayu(subibles);
@@ -923,7 +902,10 @@ export default function CargarArchivosView() {
           const { error: errSubida } = await supabase.storage
             .from(BUCKET)
             .uploadToSignedUrl(json.ruta, json.token, p.file);
-          if (errSubida) throw new Error(errSubida.message);
+          if (errSubida) throw errorDeRespuesta(new Response(null, { status: 503 }), { aviso: {
+            origen: "base", titulo: "El depósito de archivos no recibió el archivo",
+            que: "No se subió.", hacer: "Vuelve a apretar Subir.", guardado: false,
+          } }, "");
 
           // 3. Se deja constancia de quién subió qué.
           await fetch("/api/archivos/registrar", {
@@ -936,9 +918,11 @@ export default function CargarArchivosView() {
         editarPreparado(p.id, { estado: "listo" });
         ok++;
       } catch (e) {
+        // El texto técnico del depósito no sirve en la caja: va el aviso en una línea.
+        const a = avisoDe(e);
         editarPreparado(p.id, {
           estado: "error",
-          error: e instanceof Error ? e.message : "Error al subir",
+          error: [a.titulo, a.hacer].filter(Boolean).join(". "),
         });
       }
     }
@@ -961,8 +945,9 @@ export default function CargarArchivosView() {
   /* ── Quitar del depósito ────────────────────────────────────────────────── */
 
   const handleQuitar = async (ruta: string) => {
+    if (quitando !== null) return;
     setQuitando(ruta);
-    setError("");
+    setError(null);
     try {
       const res = await fetch("/api/archivos/pendientes", {
         method: "DELETE",
@@ -970,10 +955,10 @@ export default function CargarArchivosView() {
         body: JSON.stringify({ ruta }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "No se pudo quitar el archivo");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo quitar el archivo");
       await fetchPendientes();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Error al quitar el archivo");
+      setError(avisoDe(e));
     } finally {
       setQuitando(null);
     }
@@ -1022,180 +1007,140 @@ export default function CargarArchivosView() {
     />
   );
 
+  const SVG = { fill: "none", stroke: "currentColor", strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+  const ICO_AVISO = <svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 9v4M12 17h.01" /><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" /></svg>;
+  const ICO_PLAY = <svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M5 3l14 9-14 9V3z" /></svg>;
+
   return (
-    <div className="p-5 pb-8 space-y-4">
-      {corriendo && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 bg-white/95 backdrop-blur border border-gray-200 shadow-lg rounded-full pl-3 pr-4 py-2 animate-fade-in">
-          <svg className="w-3.5 h-3.5 animate-spin text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
-          <span className="text-xs font-medium text-gray-700">Procesando…</span>
-        </div>
-      )}
+    <div className="rd-cargar">
+      <div className="wrap">
+        <div className="page">
+          <div className="head">
+            <div>
+              <h1>Cargar archivos</h1>
+              <p className="lede">Suelta cada archivo en su caja, súbelo y procesa. <b>Antes de las 9:30.</b></p>
+            </div>
 
-      <div className={`${PANEL} animate-slide-down px-6 py-4 flex items-center justify-between flex-wrap gap-3`}>
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-lg font-semibold text-gray-900">Cargar archivos</h1>
-          <span className="text-xs text-gray-500 bg-gray-100 px-2.5 py-1 rounded-full font-medium">
-            {esperandoTotal
-              ? `${esperandoTotal} archivo(s) esperando a procesarse`
-              : "Soltá cada archivo en su caja"}
-          </span>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          {resultadoCorrida && (
-            <span
-              className={`text-xs ${corridaFallo ? "text-red-700 font-medium" : "text-gray-600"}`}
-            >
-              {resultadoCorrida}
-            </span>
-          )}
-          <button
-            onClick={handleProcesar}
-            disabled={corriendo}
-            title="Corre el proceso sobre todo lo que esté en la entrada"
-            className="flex items-center gap-1.5 text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3.5 py-1.5 rounded-full active:scale-95 transition-all duration-200 ease-(--ease-spring)"
-          >
-            <svg className={`w-3.5 h-3.5 ${corriendo ? "animate-spin" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-            </svg>
-            {corriendo ? "Procesando..." : "Procesar archivos"}
-          </button>
-        </div>
-      </div>
+            {/* Un solo botón que cambia (ronda 5 · A): Subir mientras haya algo en las
+                cajas, Procesar cuando no, ✓ Listo al terminar y después el paso siguiente. */}
+            {preparados.length > 0 ? (
+              <div className="acciones">
+                {esperandoTotal > 0 && (
+                  <button className="btn2" type="button" onClick={handleProcesar} disabled={corriendo || subiendo}>
+                    {ICO_PLAY}Procesar {esperandoTotal} en espera
+                  </button>
+                )}
+                <button className="cta" type="button" onClick={handleSubir} disabled={subiendo || leyendo || !subibles.length}>
+                  {subiendo ? (<><span className="gira" aria-hidden="true" />Subiendo…</>)
+                    : leyendo ? (<><span className="gira" aria-hidden="true" />Leyendo…</>)
+                    : (<><svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 16V4m0 0L8 8m4-4 4 4" /><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>Subir {subibles.length === 1 ? "1 archivo" : `${subibles.length} archivos`}</>)}
+                </button>
+              </div>
+            ) : fase === "terminado" ? (
+              <div className="acciones">
+                <button className="btn2" type="button" onClick={handleProcesar}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" /><path d="M3 21v-5h5" /></svg>
+                  Volver a procesar
+                </button>
+                <Link className="cta" href="/">
+                  Mirar en el consolidado
+                  <svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M5 12h14M13 6l6 6-6 6" /></svg>
+                </Link>
+              </div>
+            ) : (
+              <button
+                className="cta"
+                type="button"
+                onClick={handleProcesar}
+                disabled={corriendo || fase === "listo"}
+                title={corriendo ? "Espera a que termine la corrida" : "Corre el proceso sobre todo lo que esté en la entrada"}
+              >
+                {corriendo ? (<><span className="gira" aria-hidden="true" />Procesando…</>)
+                  : fase === "listo" ? (<span className="listo"><svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2.4} {...SVG}><path className="chk" d="M20 6 9 17l-5-5" /></svg>Listo</span>)
+                  : (<>{ICO_PLAY}Procesar archivos {esperandoTotal > 0 && <span className="c num">{esperandoTotal}</span>}</>)}
+              </button>
+            )}
+          </div>
 
-      {/* Los tres avisos entran con `animate-slide-down`: aparecen empujando la
-          página, así que caer de golpe es lo que se lee como parpadeo. */}
-      {error && (
-        <div className="text-sm text-red-600 bg-red-50 border border-red-200/80 rounded-xl px-3.5 py-2 animate-slide-down">{error}</div>
-      )}
-      {mensaje && (
-        <div className="text-sm text-green-700 bg-green-50 border border-green-200/80 rounded-xl px-3.5 py-2 animate-slide-down">{mensaje}</div>
-      )}
-      {cruceEnRojo && (
-        <div className="text-sm text-red-800 bg-red-50 border border-red-200/80 rounded-xl px-3.5 py-2 animate-slide-down">
-          Hay un archivo de cruce con problemas. Si procesás así, la corrida se va a frenar y no va a
-          entrar ningún pago.
-        </div>
-      )}
+          <div className="estado">
+            <span className={`pz ${preparados.length ? "on" : ""}`}><i />{preparados.length} en las cajas</span>
+            {enRojo > 0 && <span className="pz mal"><i />{enRojo} no se va a subir: mira el mensaje en su caja</span>}
+            {conAvisoSinResolver > 0 && <span className="pz ojo"><i />{conAvisoSinResolver} con un aviso sin confirmar</span>}
+            {revisandose > 0 && <span className="pz"><i />{revisandose} revisándose…</span>}
+            <span className={`pz ${esperandoTotal ? "on" : ""}`}><i />{esperandoTotal} esperando a procesarse</span>
+          </div>
 
-      {/* ── Archivos Cruce ── */}
-      <div className={`${PANEL} animate-fade-in [animation-delay:60ms] px-6 py-5 space-y-3`}>
-        {/* Solo el título: la descripción se quitó a pedido del usuario, por lo
-            mismo que el ejemplo de nombre en cada caja. */}
-        <h2 className="text-sm font-semibold text-gray-800">Archivos Cruce</h2>
-        <div className="grid gap-2.5 grid-cols-2 sm:grid-cols-3 lg:grid-cols-4">
-          {FUENTES_CRUCE.map((f) => renderCaja(f))}
-        </div>
-      </div>
+          <div className="avisos">
+            <AvisoError aviso={error} onCerrar={() => setError(null)} className="" />
+            {resultadoCorrida && !corridaFallo && (
+              <div className="aviso ok" role="status">
+                <svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="M20 6 9 17l-5-5" /></svg>
+                <span>{resultadoCorrida}</span>
+              </div>
+            )}
+            {mensaje && (
+              <div className="aviso ok" role="status">
+                <svg width="18" height="18" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="M20 6 9 17l-5-5" /></svg>
+                <span>{mensaje}</span>
+              </div>
+            )}
+            {cruceEnRojo && (
+              <div className="aviso mal">
+                {ICO_AVISO}
+                <span><b>Hay un archivo del cruce con problemas.</b> Si procesas así, la corrida se va a frenar y no va a entrar ningún pago. Reemplázalo o quítalo de su caja.</span>
+              </div>
+            )}
+            {payuDesparejado && (
+              <div className="aviso ojo">{ICO_AVISO}<span><b>PayU va en par.</b> {payuDesparejado}</span></div>
+            )}
+          </div>
 
-      {/* ── Ingresos de bancos ── */}
-      <div className={`${PANEL} animate-fade-in [animation-delay:100ms] px-6 py-5 space-y-3`}>
-        <h2 className="text-sm font-semibold text-gray-800">Ingresos de bancos</h2>
-        {/* 5 columnas: son 9 cajas, así entran en DOS filas (5 + 4). Con 4
-            columnas quedaban 3 filas y la última con una sola caja. */}
-        <div className="grid gap-2.5 grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-          {/* Las dos de PayU van juntas: ahí nace el lote, y así se ve por qué
-              esperar al otro archivo no es un error. Nota corta a propósito: en
-              una columna angosta, un texto largo estira esas dos cajas. */}
-          {FUENTES_BANCOS.map((f) =>
-            renderCaja(f, PAYU_PAR.includes(f.value) ? "Va en par: uno solo no se procesa." : undefined)
-          )}
-        </div>
-      </div>
+          <section className="grupo">
+            <div className="eti2">Archivos del cruce <span>{FUENTES_CRUCE.length}</span></div>
+            <div className="cajas">{FUENTES_CRUCE.map((f) => renderCaja(f))}</div>
+          </section>
 
-      {/* ── Barra de subida ── */}
-      {preparados.length > 0 && (
-        <div className={`${PANEL} px-6 py-4 flex items-center gap-3 flex-wrap sticky bottom-4 z-20 animate-fade-in`}>
-          <button
-            onClick={handleSubir}
-            disabled={subiendo || leyendo || !subibles.length}
-            className="text-sm px-3.5 py-1.5 rounded-full bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-          >
-            {subiendo ? "Subiendo..." : leyendo ? "Leyendo..." : `Subir ${subibles.length} archivo(s)`}
-          </button>
-          {revisandose > 0 && (
-            <span className="text-xs text-gray-500 animate-pulse">{revisandose} revisándose…</span>
-          )}
-          {enRojo > 0 && (
-            <span className="text-xs text-red-700 font-medium animate-fade-in">
-              {enRojo} no se va a subir: mirá el mensaje en su caja
-            </span>
-          )}
-          {conAvisoSinResolver > 0 && (
-            <span className="text-xs text-amber-700 animate-fade-in">
-              {conAvisoSinResolver} con un aviso sin confirmar
-            </span>
-          )}
-          {payuDesparejado && (
-            <span className="text-xs text-amber-700 animate-fade-in">{payuDesparejado}</span>
-          )}
-        </div>
-      )}
+          <section className="grupo">
+            <div className="eti2">Ingresos de bancos <span>{FUENTES_BANCOS.length}</span></div>
+            <div className="cajas">
+              {/* Las dos de PayU van juntas: ahí nace el lote. */}
+              {FUENTES_BANCOS.map((f) => renderCaja(f, PAYU_PAR.includes(f.value) ? "Va en par: uno solo no se procesa." : undefined))}
+            </div>
+          </section>
 
-      {/* ── Últimas corridas ── */}
-      <div className={`${PANEL} animate-fade-in [animation-delay:140ms] overflow-hidden`}>
-        <div className="px-6 py-3 border-b border-black/[0.06] flex items-center justify-between flex-wrap gap-2">
-          <h2 className="text-sm font-semibold text-gray-800">
-            Últimos archivos procesados{" "}
-            <span className="font-normal text-gray-500">({totalProcesados.toLocaleString("es-CO")})</span>
-          </h2>
-          <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={soloErrores}
-              onChange={(e) => setSoloErrores(e.target.checked)}
-              className="rounded"
-            />
-            Solo los que fallaron
-          </label>
-        </div>
-        <div className="overflow-auto max-h-[45vh]">
-          <table className="w-full text-sm border-collapse">
-            <thead className="sticky top-0 z-10">
-              <tr className="bg-gray-50 text-gray-500 text-left border-b border-black/[0.06]">
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Archivo</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Fuente</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Procesado</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Filas leídas</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Pagos nuevos</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Resultado</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Detalle</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-100">
-              {procesados.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="text-center py-10 text-gray-400">
-                    {soloErrores ? "Ningún archivo falló" : "Todavía no se ha procesado ningún archivo"}
-                  </td>
-                </tr>
-              ) : (
-                procesados.map((p) => (
-                  <tr
-                    key={p.id}
-                    className={`hover:bg-gray-50/70 transition-colors duration-100 ${p.resultado === "error" ? "bg-red-50/40" : ""}`}
-                  >
-                    <td className="px-4 py-2.5 text-gray-700 break-all">{p.nombre}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">
-                      {ETIQUETA_FUENTE[p.fuente] ?? p.fuente}
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtFecha(p.procesado_at)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{p.filas_leidas ?? "—"}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{p.pagos_nuevos ?? "—"}</td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      {p.resultado === "error" ? (
-                        <span className="bg-red-50 text-red-700 text-xs px-2 py-0.5 rounded-full">Error</span>
-                      ) : (
-                        <span className="bg-emerald-50 text-emerald-700 text-xs px-2 py-0.5 rounded-full">OK</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-xs text-gray-600 max-w-md break-words">{p.detalle ?? "—"}</td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+          <section className="grupo">
+            <div className="tcab">
+              <div className="eti2">Últimos archivos procesados <span>{totalProcesados.toLocaleString("es-CO")}</span></div>
+              <label className="solo">
+                <input type="checkbox" checked={soloErrores} onChange={(e) => setSoloErrores(e.target.checked)} />
+                Solo los que fallaron
+              </label>
+            </div>
+            <div className="tabla">
+              <div className="tr th">
+                <span>Archivo</span><span>Fuente</span><span>Procesado</span><span className="r">Filas</span><span className="r">Pagos nuevos</span><span>Resultado</span><span>Detalle</span>
+              </div>
+              <div className="cuerpo">
+                {procesados.map((p) => {
+                  const mal = p.resultado === "error";
+                  return (
+                    <div key={p.id} className="tr">
+                      <span className="mono trunc" title={p.nombre}>{p.nombre}</span>
+                      <span>{ETIQUETA_FUENTE[p.fuente] ?? p.fuente}</span>
+                      <span className="num">{fmtFecha(p.procesado_at)}</span>
+                      <span className="r num">{p.filas_leidas?.toLocaleString("es-CO") ?? "—"}</span>
+                      <span className="r num">{p.pagos_nuevos?.toLocaleString("es-CO") ?? "—"}</span>
+                      <span className={`st ${mal ? "mal" : ""}`}><i />{mal ? "Error" : "OK"}</span>
+                      <span className={`det ${mal ? "mal" : ""}`}>{p.detalle ?? "—"}</span>
+                    </div>
+                  );
+                })}
+                {procesados.length === 0 && (
+                  <p className="vaciot">{soloErrores ? "Ningún archivo falló." : "Todavía no se ha procesado ningún archivo."}</p>
+                )}
+              </div>
+            </div>
+          </section>
         </div>
       </div>
     </div>

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // Regla #3 (Spec Auto Cartera): descartar un pago ya asociado a una cuota.
@@ -23,7 +24,7 @@ export async function POST(req: NextRequest) {
   const inscrip       = (body?.inscrip as string | undefined) ?? null;
 
   if (!Number.isFinite(asociacionId) || !llave || !matchingKey || !documento) {
-    return NextResponse.json({ error: "asociacion_id, llave, matching_key y documento son requeridos" }, { status: 400 });
+    return rechazo("asociacion_id, llave, matching_key y documento son requeridos", { ruta: "cartera-preventiva/descartar-pago", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -34,10 +35,10 @@ export async function POST(req: NextRequest) {
     .eq("id", asociacionId)
     .maybeSingle();
 
-  if (fetchError) return NextResponse.json({ error: fetchError.message }, { status: 500 });
-  if (!asociacion) return NextResponse.json({ error: "Asociación no encontrada" }, { status: 404 });
+  if (fetchError) return errorDeBase(fetchError, { ruta: "cartera-preventiva/descartar-pago", user });
+  if (!asociacion) return rechazo("Asociación no encontrada", { ruta: "cartera-preventiva/descartar-pago", user }, { status: 404 });
   if (asociacion.matching_key !== matchingKey || asociacion.llave !== llave) {
-    return NextResponse.json({ error: "La asociación no coincide con el pago/cuota indicados" }, { status: 400 });
+    return rechazo("La asociación no coincide con el pago/cuota indicados", { ruta: "cartera-preventiva/descartar-pago", user }, { status: 400 });
   }
 
   const monto = Number(asociacion.monto);
@@ -65,7 +66,7 @@ export async function POST(req: NextRequest) {
       filters: { asociacion_id: asociacionId, matching_key: matchingKey, llave, error: rpcError.message, view: "pago_asociaciones+cartera_saldos_favor" },
       result_count: 0,
     });
-    return NextResponse.json({ error: rpcError.message }, { status: 500 });
+    return errorDeBase(rpcError, { ruta: "cartera-preventiva/descartar-pago", user });
   }
 
   logAudit({

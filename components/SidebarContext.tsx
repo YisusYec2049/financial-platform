@@ -2,28 +2,23 @@
 
 import { createContext, useContext, useState, type ReactNode } from "react";
 
-const EXPANDED_WIDTH = 224;
-const COLLAPSED_WIDTH = 56;
-
+/**
+ * La barra lateral del rediseño (marco C): fija, y se recoge con su botón —no al
+ * pasar el mouse—. Las pantallas con su propia bandeja de navegación (Identificación,
+ * Cartera) arrancan con ella recogida, para no tener dos menús de texto seguidos
+ * (Guía de Diseño, ronda 3).
+ */
 type SidebarContextValue = {
   collapsed: boolean;
   setCollapsed: (collapsed: boolean) => void;
-  width: number;
 };
 
 const SidebarContext = createContext<SidebarContextValue | null>(null);
 
-export function SidebarProvider({ children }: { children: ReactNode }) {
-  const [collapsed, setCollapsed] = useState(true);
-
+export function SidebarProvider({ children, recogida = false }: { children: ReactNode; recogida?: boolean }) {
+  const [collapsed, setCollapsed] = useState(recogida);
   return (
-    <SidebarContext.Provider
-      value={{
-        collapsed,
-        setCollapsed,
-        width: collapsed ? COLLAPSED_WIDTH : EXPANDED_WIDTH,
-      }}
-    >
+    <SidebarContext.Provider value={{ collapsed, setCollapsed }}>
       {children}
     </SidebarContext.Provider>
   );

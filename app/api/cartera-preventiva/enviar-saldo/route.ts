@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // Enviar plata de una persona a OTRO documento.
@@ -58,7 +59,7 @@ export async function POST(req: NextRequest) {
     );
   }
   if (saldoId != null && !Number.isFinite(saldoId)) {
-    return NextResponse.json({ error: "saldo_id inválido" }, { status: 400 });
+    return rechazo("saldo_id inválido", { ruta: "cartera-preventiva/enviar-saldo", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -121,7 +122,7 @@ export async function POST(req: NextRequest) {
     });
     // Las validaciones de las funciones son todas "el estado de la base no permite
     // esto", no "el cuerpo viene mal": 409, y la pantalla muestra el mensaje.
-    return NextResponse.json({ error: error.message }, { status: 409 });
+    return errorDeBase(error, { ruta: "cartera-preventiva/enviar-saldo", user });
   }
 
   // Es la única acción del sistema que mueve plata de una persona a otra, así que

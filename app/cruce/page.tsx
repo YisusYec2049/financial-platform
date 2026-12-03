@@ -3,7 +3,7 @@ import CruceView from "@/components/CruceView";
 
 export default function CrucePage() {
   return (
-    <DashboardShell>
+    <DashboardShell recogida>
       <CruceView />
     </DashboardShell>
   );

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase, rechazo } from "@/lib/errores";
 
 // Documento y correo editables (§2.3 consolidado / §3.3 excepciones): corrigen
 // identification y/o email de una transacción puntual (ej. NIT sin dígito de
@@ -48,10 +49,7 @@ export async function POST(req: NextRequest) {
   const correoCorregido    = (body?.correo_corregido as string | undefined)?.trim();
 
   if (!matchingKey || (!documentoCorregido && !correoCorregido)) {
-    return NextResponse.json(
-      { error: "matching_key y al menos uno de documento_corregido / correo_corregido son requeridos" },
-      { status: 400 },
-    );
+    return rechazo("Falta el pago o el dato corregido", { ruta: "/api/transactions/correct-document", user }, { status: 400, hacer: "Escribe el documento o el correo y vuelve a guardar." });
   }
 
   const supabase = createAdminClient();
@@ -62,8 +60,8 @@ export async function POST(req: NextRequest) {
     .eq("matching_key", matchingKey)
     .maybeSingle();
 
-  if (txError) return NextResponse.json({ error: txError.message }, { status: 500 });
-  if (!tx) return NextResponse.json({ error: "Transacción no encontrada" }, { status: 404 });
+  if (txError) return errorDeBase(txError, { ruta: "/api/transactions/correct-document", user, datos: { matching_key: matchingKey } });
+  if (!tx) return rechazo("Ese pago ya no está en el consolidado", { ruta: "/api/transactions/correct-document", user, datos: { matching_key: matchingKey } }, { status: 404, hacer: "Recarga la página: pudo cambiar con la última corrida." });
 
   const documentoOriginal = tx.identification;
   const correoOriginal    = tx.email;
@@ -83,7 +81,7 @@ export async function POST(req: NextRequest) {
     .from("consolidated_transactions")
     .update(cambios)
     .eq("matching_key", matchingKey);
-  if (updateTxError) return NextResponse.json({ error: updateTxError.message }, { status: 500 });
+  if (updateTxError) return errorDeBase(updateTxError, { ruta: "/api/transactions/correct-document", user, datos: { matching_key: matchingKey } });
 
   // NO tocar cruce_cartera.identification: matching-test compara el documento
   // guardado ahí contra el de consolidated_transactions para detectar que alguien
@@ -102,7 +100,7 @@ export async function POST(req: NextRequest) {
         matching_key_nuevo: matchingKey,
         fecha_correccion: new Date().toISOString().slice(0, 10),
       });
-    if (correccionError) return NextResponse.json({ error: correccionError.message }, { status: 500 });
+    if (correccionError) return errorDeBase(correccionError, { ruta: "/api/transactions/correct-document", user, datos: { matching_key: matchingKey, paso: "documento_correcciones" } });
   }
 
   logAudit({

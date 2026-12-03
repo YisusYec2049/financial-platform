@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase } from "@/lib/errores";
 import { sanitizeSearch } from "@/lib/search";
 import { categoriaDe, coincideCategoria, etiquetaCategoria, fetchApartados } from "@/lib/apartados";
 
@@ -60,7 +61,7 @@ export async function GET(req: NextRequest) {
   // como normales, y la lista por tipo incompleta. Se pide SIEMPRE, no solo al
   // filtrar, porque ahora el archivo también dice la categoría de cada fila.
   const { apartados, error: errApartados } = await fetchApartados(supabase);
-  if (errApartados) return NextResponse.json({ error: errApartados }, { status: 500 });
+  if (errApartados) return errorDeBase({ message: errApartados }, { ruta: "/api/transactions/download", user, lectura: true });
 
   let allData: Fila[] = [];
 
@@ -73,7 +74,7 @@ export async function GET(req: NextRequest) {
     if (categoria === "normal") {
       for (let from = 0; allData.length < MAX_ROWS; from += BATCH) {
         const { data, error } = await base().range(from, from + BATCH - 1);
-        if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+        if (error) return errorDeBase(error, { ruta: "/api/transactions/download", user, lectura: true });
         for (const row of (data ?? []) as Fila[]) {
           if (!apartados.has(row.matching_key as string)) allData.push(row);
         }
@@ -81,13 +82,13 @@ export async function GET(req: NextRequest) {
       }
     } else {
       const llaves = [...apartados.entries()]
-        .filter(([, a]) => coincideCategoria(categoriaDe(a), categoria))
+        .filter(([, a]) => categoria === "apartados" || coincideCategoria(categoriaDe(a), categoria))
         .map(([k]) => k);
       // 300 por lote: con 800 ya se roza el tope de URL, y una llave que no entra en
       // la consulta se leería como "este pago no es de esta categoría".
       for (let i = 0; i < llaves.length && allData.length < MAX_ROWS; i += 300) {
         const { data, error } = await base().in("matching_key", llaves.slice(i, i + 300));
-        if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+        if (error) return errorDeBase(error, { ruta: "/api/transactions/download", user, lectura: true });
         allData.push(...((data ?? []) as Fila[]));
       }
       // Los lotes vienen ordenados por dentro pero no entre sí. Comparación cruda:
@@ -104,7 +105,7 @@ export async function GET(req: NextRequest) {
     for (let from = 0; allData.length < MAX_ROWS; from += BATCH) {
       const batchSize = Math.min(BATCH, MAX_ROWS - allData.length);
       const { data, error } = await base().range(from, from + batchSize - 1);
-      if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+      if (error) return errorDeBase(error, { ruta: "/api/transactions/download", user, lectura: true });
       if (!data || data.length === 0) break;
       allData = allData.concat(data as Fila[]);
       if (data.length < batchSize) break;

@@ -1,0 +1,34 @@
+/* Generado desde el lienzo (Main.dc.html). Encerrado bajo .rd-login. */
+.rd-login{margin:0}
+.rd-login{min-height:100vh;display:grid;place-items:center;padding:32px 20px;box-sizing:border-box;background:radial-gradient(900px 420px at 50% -10%,#eff6ff,transparent 70%),#fff;font-family:var(--font-geist-sans),Geist,ui-sans-serif,system-ui,sans-serif;color:#172554;font-size:15px;line-height:1.5}
+.rd-login *{box-sizing:border-box}
+.rd-login .caja{position:relative;overflow:hidden;width:100%;max-width:400px;display:flex;flex-direction:column;gap:22px;padding:32px 30px 28px;border-radius:22px;border:1px solid #dbeafe;background:#fff;box-shadow:0 26px 50px -30px rgba(29,78,216,.35);transition:border-color .5s cubic-bezier(.22,.8,.24,1),box-shadow .5s cubic-bezier(.22,.8,.24,1);animation:rd-login-entra .7s cubic-bezier(.22,.8,.24,1) backwards}
+.rd-login .caja::before{content:"";position:absolute;left:0;top:0;height:3px;width:0;background:#1d4ed8;transition:width .7s cubic-bezier(.22,.8,.24,1)}
+.rd-login .caja:hover,.rd-login .caja:focus-within{border-color:#93c5fd;box-shadow:0 30px 60px -28px rgba(29,78,216,.45)}
+.rd-login .caja:focus-within::before{width:100%}
+.rd-login .marca{display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center}
+.rd-login .marca i{width:48px;height:48px;border-radius:14px;background:#1d4ed8;display:grid;place-items:center;color:#fff;animation:rd-login-pop .7s cubic-bezier(.22,.8,.24,1) backwards .15s}
+.rd-login .marca h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.02em;line-height:1.2}
+.rd-login .marca p{margin:-6px 0 0;font-size:14px;color:#3a5fae}
+.rd-login .campos{display:flex;flex-direction:column;gap:14px}
+.rd-login .campos > *{animation:rd-login-sube .55s cubic-bezier(.22,.8,.24,1) backwards}
+.rd-login .campos > :nth-child(1){animation-delay:.2s}
+.rd-login .campos > :nth-child(2){animation-delay:.27s}
+.rd-login .campos > :nth-child(3){animation-delay:.34s}
+.rd-login .field{display:flex;flex-direction:column;gap:6px}
+.rd-login .field label{font-size:13px;font-weight:500;color:#1e40af}
+.rd-login .inp{width:100%;min-height:46px;border:1px solid #bfdbfe;background:#f5f9ff;border-radius:14px;padding:10px 14px;font:inherit;font-size:15px;color:#172554;transition:border-color .5s,background .5s,box-shadow .5s}
+.rd-login .inp::placeholder{color:#4468b8;opacity:.75}
+.rd-login .inp:focus{outline:0;background:#fff;border-color:#1d4ed8;box-shadow:0 0 0 3px #dbeafe}
+.rd-login .inp-w{position:relative}
+.rd-login .ver{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:36px;height:36px;border:0;border-radius:10px;background:transparent;color:#3a5fae;display:grid;place-items:center;cursor:pointer}
+.rd-login .ver:hover{background:#eff6ff;color:#1d4ed8}
+.rd-login .btn{text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;border-radius:999px;border:0;background:#1d4ed8;color:#fff;font:inherit;font-weight:500;font-size:15px;cursor:pointer;transition:background .5s cubic-bezier(.22,.8,.24,1),transform .5s cubic-bezier(.22,.8,.24,1),box-shadow .5s cubic-bezier(.22,.8,.24,1)}
+.rd-login .btn:hover{background:#1e40af;transform:translateY(-2px);box-shadow:0 18px 30px -18px rgba(29,78,216,.6)}
+.rd-login .pie{margin:0;text-align:center;font-size:13px;color:#3a5fae}
+@keyframes rd-login-entra{from{opacity:0;transform:translateY(16px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes rd-login-pop{from{opacity:0;transform:scale(.6) rotate(-8deg)}to{opacity:1;transform:none}}
+@keyframes rd-login-sube{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.rd-login *{animation:none!important;transition:none!important}}
+.rd-login .btn:disabled{opacity:.6;cursor:default;transform:none;box-shadow:none}
+.rd-login .err{margin:0;padding:10px 14px;border-radius:14px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:14px;animation:rd-login-sube .4s cubic-bezier(.22,.8,.24,1) backwards}

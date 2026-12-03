@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeDeposito } from "@/lib/errores";
 import { createAdminClient } from "@/lib/supabase/server";
 import { BUCKET, REVISION, esFuenteValida, rutaEntrada } from "@/lib/fuentes";
 
@@ -80,7 +81,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 502 });
+      return errorDeDeposito("Este archivo no entró a la bandeja; sigue en su caja.", { ruta: "/api/archivos/revision", user, datos: { fuente, nombre } }, error.message);
     }
 
     await logAudit({
@@ -91,7 +92,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ ok: true, ruta: hacia });
   } catch {
-    return NextResponse.json({ error: "No se pudo contactar el depósito." }, { status: 502 });
+    return errorDeDeposito("Este archivo no entró a la bandeja; sigue en su caja.", { ruta: "/api/archivos/revision", user, datos: { fuente, nombre } });
   }
 }
 

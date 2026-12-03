@@ -12,6 +12,11 @@ import { esPagoSinAplicar } from "@/lib/pagoSinAplicar";
 // cliente de servidor (`import type`, que se borra al compilar), así que nada de
 // `next/headers` entra al navegador.
 import { ERROR_CERRADA_POR_CARTERA } from "@/lib/cerradasManual";
+import { avisoDe, avisoUsuario, errorDeRespuesta, type Aviso } from "@/lib/aviso";
+import AvisoError from "@/components/AvisoError";
+import Desplegable from "@/components/Desplegable";
+import { useAbreCierra } from "@/lib/useAbreCierra";
+import "@/styles/rediseno/cartera.css";
 
 // Solo pregunta a Drive si llegó cartera nueva: corre sync_cartera.py y nada
 // más (~4 s) vía /api/cartera-preventiva/sync. NO recalcula el cruce — eso
@@ -60,7 +65,7 @@ function BuscarArchivosButton({ onDone }: { onDone: () => Promise<number | null>
       try {
         const res  = await fetch("/api/cruce/trigger/status");
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Error al consultar el estado");
+        if (!res.ok) throw errorDeRespuesta(res, json, "Error al consultar el estado");
         if (json.status !== "running") await finish(json.exit_code ?? 0, json.log_tail || "");
       } catch (err) {
         stopPolling();
@@ -103,7 +108,7 @@ function BuscarArchivosButton({ onDone }: { onDone: () => Promise<number | null>
       if (statusJson.status !== "running") {
         const res  = await fetch("/api/cartera-preventiva/sync", { method: "POST" });
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "No se pudo iniciar la búsqueda");
+        if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo iniciar la búsqueda");
       }
       startPolling();
     } catch (err) {
@@ -112,23 +117,23 @@ function BuscarArchivosButton({ onDone }: { onDone: () => Promise<number | null>
     }
   };
 
+  // Se bloquea y gira mientras la búsqueda corre, igual que «Actualizar cruce».
   return (
-    <div className="flex flex-col items-end gap-1">
+    <>
+      {message && !running && <span className="msgB" role="status">{message}</span>}
+      {error && <span className="msgB mal" role="alert">{error}</span>}
       <button
+        type="button"
         onClick={handleClick}
         disabled={running}
-        title="Revisa si hay cartera nueva en Drive y la deja en espera. No recalcula el cruce ni activa la cartera: eso sigue siendo 'Cargar Cartera'."
-        className="flex items-center gap-1.5 bg-emerald-600 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-emerald-700 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-60"
+        aria-disabled={running}
+        title={running ? "Revisando Drive… espera a que termine" : "Revisa si hay cartera nueva en Drive y la deja en espera. No recalcula el cruce ni activa la cartera: eso sigue siendo «Cargar Cartera»."}
+        className={`btn3 ${running ? "ocupado" : ""}`}
       >
-        <svg className={`w-4 h-4 ${running ? "animate-spin" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-        </svg>
-        {running ? "Buscando..." : "Buscar archivos nuevos"}
+        <svg className={running ? "gira" : ""} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4" /><path d="M21 3v6h-6" /></svg>
+        {running ? "Buscando archivos…" : "Buscar archivos nuevos"}
       </button>
-      {running && <span className="text-[11px] text-gray-500">Revisando Drive...</span>}
-      {message && !running && <span className="text-[11px] text-gray-600 max-w-xs text-right">{message}</span>}
-      {error && <span className="text-[11px] text-red-600 max-w-xs text-right whitespace-pre-wrap">{error}</span>}
-    </div>
+    </>
   );
 }
 
@@ -251,6 +256,11 @@ const ACTIVAR_POLL_MS  = 3000;
 const ACTIVAR_GRACE_MS = 10000;
 const ACTIVAR_MAX_MS   = 5 * 60 * 1000;
 
+/** El día en hora Colombia (la app puede correr en UTC), corrido `delta` días. */
+function diaColombia(delta: number): string {
+  return new Date(Date.now() + delta * 86_400_000).toLocaleDateString("en-CA", { timeZone: "America/Bogota" });
+}
+
 export default function CarteraPreventivaView() {
   const [data, setData]                 = useState<CarteraPreventivaRow[]>([]);
   const [total, setTotal]               = useState(0);
@@ -277,7 +287,12 @@ export default function CarteraPreventivaView() {
   const [diferencia, setDiferencia] = useSessionState("cartera_preventiva.diferencia", "");
   const [medios, setMedios]             = useState<{ label: string; value: string }[]>([]);
   const [fetchError, setFetchError]     = useState("");
-  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const dl    = useAbreCierra(300);
+  const panel = useAbreCierra(400);
+  // La casilla de la tabla que se está corrigiendo: "venc:<llave>", "cuota:<llave>" o "pago:<llave>".
+  const [editando, setEditando] = useState<string | null>(null);
+  const cuerpoRef = useRef<HTMLDivElement>(null);
+  const marcaRef  = useRef<HTMLDivElement>(null);
   const [multiInscripcionDocs, setMultiInscripcionDocs] = useState<Set<string>>(new Set());
   const [ultimaCuotaLlaves, setUltimaCuotaLlaves] = useState<Set<string>>(new Set());
   // 🔴 Los pagos y los saldos disponibles son del DOCUMENTO —una sola consulta
@@ -288,7 +303,7 @@ export default function CarteraPreventivaView() {
   // a la vez, que es el defecto que se corrigió hoy.
   const [asociarData, setAsociarData]           = useState<Record<string, { inscripciones: InscripcionPendiente[]; pagos: PagoAsociable[] }>>({});
   const [asociarLoading, setAsociarLoading]     = useState<Record<string, boolean>>({});
-  const [asociarError, setAsociarError]         = useState<Record<string, string>>({});
+  const [asociarError, setAsociarError]         = useState<Record<string, Aviso | null>>({});
   const [montoOtroValor, setMontoOtroValor]     = useState<Record<string, string>>({});
   // Envío de saldo a otro documento. Todo va por pago (`${doc}:${matching_key}`),
   // que es la unidad sobre la que se decide: un pago puede cubrir a dos personas.
@@ -297,7 +312,7 @@ export default function CarteraPreventivaView() {
   const [enviarMontoInput, setEnviarMontoInput] = useState<Record<string, string>>({});
   const [enviarDestino, setEnviarDestino]       = useState<Record<string, DestinoTraslado | null>>({});
   const [enviarBuscando, setEnviarBuscando]     = useState<Record<string, boolean>>({});
-  const [enviarError, setEnviarError]           = useState<Record<string, string>>({});
+  const [enviarError, setEnviarError]           = useState<Record<string, Aviso | null>>({});
   const [cierreOpen, setCierreOpen]             = useState<Record<string, boolean>>({});
   const [cierreFecha, setCierreFecha]           = useState<Record<string, string>>({});
   const [cuotaEdits, setCuotaEdits]             = useState<Record<string, string>>({});
@@ -305,7 +320,7 @@ export default function CarteraPreventivaView() {
   const [pagoEdits, setPagoEdits]               = useState<Record<string, string>>({});
   const [rowSaving, setRowSaving]               = useState<string | null>(null);
   const [rowMessage, setRowMessage]             = useState<Record<string, string>>({});
-  const [rowError, setRowError]                 = useState<Record<string, string>>({});
+  const [rowError, setRowError]                 = useState<Record<string, Aviso | null>>({});
   const [saldosFavor, setSaldosFavor]           = useState<SaldoFavorRow[]>([]);
   // Ya no hay un `asociarSaldoOpen`: los saldos a favor son una SECCIÓN del panel de
   // asociar, no un panel aparte. Eran dos botones que abrían dos cosas distintas
@@ -314,7 +329,7 @@ export default function CarteraPreventivaView() {
   const [descartarOpen, setDescartarOpen]       = useState<Record<string, boolean>>({});
   const [descartarData, setDescartarData]       = useState<Record<string, AsociacionRow[]>>({});
   const [descartarLoading, setDescartarLoading] = useState<Record<string, boolean>>({});
-  const [descartarError, setDescartarError]     = useState<Record<string, string>>({});
+  const [descartarError, setDescartarError]     = useState<Record<string, Aviso | null>>({});
   // "Descartar y marcar pagada por Cartera" (2026-08-31): suelta los pagos de la
   // cuota y la cierra por Cartera de un clic. Comparte los datos del panel de
   // descartar (misma consulta), pero su propio abierto/cerrado.
@@ -327,7 +342,7 @@ export default function CarteraPreventivaView() {
   const [stagingCount, setStagingCount]         = useState(0);
   const [activando, setActivando]               = useState(false);
   const [activarMessage, setActivarMessage]     = useState("");
-  const [activarError, setActivarError]         = useState("");
+  const [activarError, setActivarError]         = useState<Aviso | null>(null);
   const [agregarOpen, setAgregarOpen]           = useState(false);
   const [agregarForm, setAgregarForm]           = useState({
     cruce_access: "", inscrip: "", fecha_vencimiento: "", valor_cuota: "",
@@ -337,12 +352,12 @@ export default function CarteraPreventivaView() {
   const [agregarEnCartera, setAgregarEnCartera] = useState<string[]>([]);
   const [agregarBuscando, setAgregarBuscando]   = useState(false);
   const [agregarGuardando, setAgregarGuardando] = useState(false);
-  const [agregarError, setAgregarError]         = useState("");
+  const [agregarError, setAgregarError]         = useState<Aviso | null>(null);
   const [agregarMessage, setAgregarMessage]     = useState("");
   const [cerrarDiaOpen, setCerrarDiaOpen]       = useState(false);
   const [cerrandoDia, setCerrandoDia]           = useState(false);
   const [cerrarDiaMessage, setCerrarDiaMessage] = useState("");
-  const [cerrarDiaError, setCerrarDiaError]     = useState("");
+  const [cerrarDiaError, setCerrarDiaError]     = useState<Aviso | null>(null);
   const searchTimeout                   = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef              = useRef<AbortController | null>(null);
   // El contenedor con scroll de la tabla. Lo lee el efecto que conserva el borde
@@ -381,7 +396,7 @@ export default function CarteraPreventivaView() {
     try {
       const res  = await fetch(`/api/cartera-preventiva?${params}`, { signal });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cargar datos");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al cargar datos");
       setData(json.data || []);
       setTotal(json.count || 0);
       setRenglones(typeof json.renglones === "number" ? json.renglones : null);
@@ -510,13 +525,11 @@ export default function CarteraPreventivaView() {
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setDropdownOpen(false);
-      }
+      if (dl.abierto && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) dl.cerrar();
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [dl]);
 
   // El cajón se cierra con Escape. 🔴 NO se cierra al hacer clic fuera, y es la
   // decisión que lo define: es un cajón que NO bloquea la tabla (sin fondo
@@ -584,13 +597,12 @@ export default function CarteraPreventivaView() {
   };
 
   const downloadExcel = async () => {
-    setDropdownOpen(false);
     setLoading(true);
     setFetchError("");
     try {
       const res  = await fetch(`/api/cartera-preventiva/download?${buildDownloadParams()}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al descargar");
       const allRows = json.data || [];
       if (json.truncated) {
         setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros para acotar la búsqueda.");
@@ -607,13 +619,12 @@ export default function CarteraPreventivaView() {
   };
 
   const downloadCSV = async () => {
-    setDropdownOpen(false);
     setLoading(true);
     setFetchError("");
     try {
       const res  = await fetch(`/api/cartera-preventiva/download?${buildDownloadParams()}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al descargar");
       if (json.truncated) {
         setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros para acotar la búsqueda.");
       }
@@ -657,8 +668,6 @@ export default function CarteraPreventivaView() {
   const fmtMonto = (v: number | null) =>
     v != null ? new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(v) : "—";
 
-  const PANEL = "bg-white rounded-2xl border border-black/[0.06] shadow-[0_1px_1px_rgba(0,0,0,0.03),0_8px_20px_-12px_rgba(0,0,0,0.15)]";
-  const INPUT = "border border-black/10 bg-gray-50/60 rounded-xl px-3 py-1.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors";
 
   // Diferencia (§4.9): pasa a poder ser positiva (saldo a favor, pagó de más)
   // con la Fase 8 de matching-test. Antes solo era negativa (debe) o 0 (exacto).
@@ -668,21 +677,21 @@ export default function CarteraPreventivaView() {
     // estado real NO es "Pagada completa" ni "Saldo:" — es que le faltó el pago.
     // Va primero, para que gane sobre el chequeo de `diferencia < 0`.
     if (row.notificacion === "FALTA DE PAGO") {
-      return <span className="bg-red-50 text-red-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">FALTA DE PAGO</span>;
+      return <span className="bdg rojo">FALTA DE PAGO</span>;
     }
     if (!row.fecha_pago) {
-      return <span className="bg-gray-100 text-gray-500 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">Sin pago identificado</span>;
+      return <span className="bdg">Sin pago identificado</span>;
     }
     if (row.diferencia === 0) {
-      return <span className="bg-emerald-50 text-emerald-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">Pagada completa</span>;
+      return <span className="bdg verde">Pagada completa</span>;
     }
     if (row.diferencia != null && row.diferencia < 0) {
-      return <span className="bg-orange-50 text-orange-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">Saldo: {fmtMonto(Math.abs(row.diferencia))}</span>;
+      return <span className="bdg naranja">Saldo: {fmtMonto(Math.abs(row.diferencia))}</span>;
     }
     if (row.diferencia != null && row.diferencia > 0) {
-      return <span className="bg-teal-50 text-teal-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">Saldo a favor: {fmtMonto(row.diferencia)}</span>;
+      return <span className="bdg teal">Saldo a favor: {fmtMonto(row.diferencia)}</span>;
     }
-    return <span className="bg-gray-100 text-gray-500 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">—</span>;
+    return <span className="bdg">—</span>;
   };
 
   const isPagoParcial = (row: CarteraPreventivaRow) => row.diferencia != null && row.diferencia < 0;
@@ -694,15 +703,15 @@ export default function CarteraPreventivaView() {
   // viejas, si quedara alguna fila sin reprocesar) se muestra como texto plano.
   const notificacionBadge = (row: CarteraPreventivaRow) => {
     if (row.notificacion === "SOBRANTE") {
-      return <span className="bg-blue-50 text-blue-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">SOBRANTE</span>;
+      return <span className="bdg azul">SOBRANTE</span>;
     }
     if (row.notificacion === "EXCEDENTE") {
-      return <span className="bg-purple-50 text-purple-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">EXCEDENTE</span>;
+      return <span className="bdg morado">EXCEDENTE</span>;
     }
     if (row.notificacion === "CONDONADO") {
       return (
         <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-          <span className="bg-emerald-50 text-emerald-700 text-xs px-2 py-0.5 rounded-full">CONDONADO</span>
+          <span className="bdg verde">CONDONADO</span>
           {row.diferencia != null && <span className="text-xs text-gray-500">{fmtMonto(Math.abs(row.diferencia))}</span>}
         </span>
       );
@@ -722,7 +731,7 @@ export default function CarteraPreventivaView() {
     // manual. Por PREFIJO: el monto viene pegado dentro del texto y cambia con él.
     if (esPagoSinAplicar(row.notificacion)) {
       return (
-        <span className="bg-amber-100 text-amber-800 text-xs px-2 py-0.5 rounded-full whitespace-nowrap font-medium">
+        <span className="bdg ambar">
           {row.notificacion}
         </span>
       );
@@ -730,7 +739,7 @@ export default function CarteraPreventivaView() {
     // Regla #8: cierre manual ya aplicado por el pipeline (valor_pago =
     // valor_a_cobrar, medio_pago = 'Cartera').
     if (row.notificacion === "CARTERA") {
-      return <span className="bg-slate-100 text-slate-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">CARTERA</span>;
+      return <span className="bdg">CARTERA</span>;
     }
     return <span className="text-gray-500 text-xs whitespace-nowrap">{fmt(row.notificacion)}</span>;
   };
@@ -742,13 +751,6 @@ export default function CarteraPreventivaView() {
   const necesitaUltimaCuota = (row: CarteraPreventivaRow) =>
     row.notificacion === "SOBRANTE" || (row.diferencia != null && row.diferencia < 0);
 
-  const rowTint = (row: CarteraPreventivaRow) => {
-    if (!row.fecha_pago) return "";
-    if (row.diferencia === 0) return "bg-emerald-50/30";
-    if (row.diferencia != null && row.diferencia < 0) return "bg-orange-50/30";
-    if (row.diferencia != null && row.diferencia > 0) return "bg-teal-50/30";
-    return "";
-  };
 
   // El pipeline corre 1 vez al día; las acciones de confirmación de esta
   // vista (asociar pago, cerrar cartera, corregir valor cuota) deben poder
@@ -756,7 +758,25 @@ export default function CarteraPreventivaView() {
   // Al terminar el recálculo hay que refrescar también el ledger: los saldos
   // los recalcula el pipeline, así que quedarse con la resta local de
   // handleAsociarSaldo dejaría el panel mostrando un número que ya no es.
-  const { fireTrigger, reprocesoBadge, marcaFila } = useReproceso(() => { fetchData(page); fetchSaldosFavor(); });
+  const { fireTrigger, reprocesoBadge, marcaFila, reprocesando } = useReproceso(() => { fetchData(page); fetchSaldosFavor(); });
+
+  // 🔴 UN botón que guarda a la vez, y ninguno mientras recalcula (2/12/2026).
+  // El 8/10 un mismo saldo se asoció 7 veces en 33 s y el 6/11 dos veces en 4 s:
+  // cada botón se apagaba solo con SU llave, así que el de al lado —o el mismo,
+  // apenas terminaba— seguía vivo sobre un panel que ya no decía la verdad.
+  // El ref y no solo el estado: dos clics en el mismo fotograma ven el mismo
+  // `rowSaving` todavía en null.
+  const enCursoRef = useRef<string | null>(null);
+  const reprocesandoRef = useRef(false);
+  useEffect(() => { reprocesandoRef.current = reprocesando; }, [reprocesando]);
+  const empezar = (key: string) => {
+    if (enCursoRef.current || reprocesandoRef.current) return false;
+    enCursoRef.current = key;
+    setRowSaving(key);
+    return true;
+  };
+  const terminar = () => { enCursoRef.current = null; setRowSaving(null); };
+  const ocupado = rowSaving !== null || reprocesando;
 
   // Recarga los candidatos del panel desde el servidor. Se usa al abrirlo y
   // después de asociar: el decremento local del "restante" da feedback
@@ -764,14 +784,14 @@ export default function CarteraPreventivaView() {
   // releyendo — si no, el panel sigue mostrando lo que faltaba antes.
   const fetchAsociarData = useCallback(async (doc: string) => {
     setAsociarLoading((prev) => ({ ...prev, [doc]: true }));
-    setAsociarError((prev) => ({ ...prev, [doc]: "" }));
+    setAsociarError((prev) => ({ ...prev, [doc]: null }));
     try {
       const res  = await fetch(`/api/cartera-preventiva/asociar?documento=${encodeURIComponent(doc)}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cargar candidatos");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al cargar candidatos");
       setAsociarData((prev) => ({ ...prev, [doc]: { inscripciones: json.inscripciones || [], pagos: json.pagos || [] } }));
     } catch (err) {
-      setAsociarError((prev) => ({ ...prev, [doc]: err instanceof Error ? err.message : "Error inesperado" }));
+      setAsociarError((prev) => ({ ...prev, [doc]: avisoDe(err) }));
     } finally {
       setAsociarLoading((prev) => ({ ...prev, [doc]: false }));
     }
@@ -789,9 +809,9 @@ export default function CarteraPreventivaView() {
   const handleAsociar = async (row: CarteraPreventivaRow, pago: PagoAsociable, monto: number) => {
     const doc = row.cruce_access;
     const actionKey = `${pago.matching_key}:${row.llave}`;
-    setRowSaving(actionKey);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
-    setAsociarError((prev) => ({ ...prev, [doc]: "" }));
+    if (!empezar(actionKey)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
+    setAsociarError((prev) => ({ ...prev, [doc]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/asociar", {
         method: "POST",
@@ -799,7 +819,7 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ matching_key: pago.matching_key, llave: row.llave, monto }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al asociar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al asociar");
       setAsociarData((prev) => {
         const current = prev[doc];
         if (!current) return prev;
@@ -812,7 +832,7 @@ export default function CarteraPreventivaView() {
       fetchAsociarData(doc);
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
       // El servidor revalida el sello, cuánto le queda al pago y que la cuota no
       // esté declarada pagada por Cartera, así que un rechazo suele significar que
       // este panel está desactualizado (otra pestaña, o el botón de al lado hace 14
@@ -820,7 +840,7 @@ export default function CarteraPreventivaView() {
       // sigue ofreciendo plata que ya no está.
       fetchAsociarData(doc);
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -832,12 +852,12 @@ export default function CarteraPreventivaView() {
     const doc = documento.trim();
     if (!doc) return;
     setEnviarBuscando((prev) => ({ ...prev, [key]: true }));
-    setEnviarError((prev) => ({ ...prev, [key]: "" }));
+    setEnviarError((prev) => ({ ...prev, [key]: null }));
     setEnviarDestino((prev) => ({ ...prev, [key]: null }));
     try {
       const res  = await fetch(`/api/cartera-preventiva/asociar?documento=${encodeURIComponent(doc)}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al buscar el documento");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al buscar el documento");
       const inscripciones = (json.inscripciones || []) as InscripcionPendiente[];
       setEnviarDestino((prev) => ({
         ...prev,
@@ -848,7 +868,7 @@ export default function CarteraPreventivaView() {
         },
       }));
     } catch (err) {
-      setEnviarError((prev) => ({ ...prev, [key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setEnviarError((prev) => ({ ...prev, [key]: avisoDe(err) }));
     } finally {
       setEnviarBuscando((prev) => ({ ...prev, [key]: false }));
     }
@@ -862,8 +882,8 @@ export default function CarteraPreventivaView() {
   const handleEnviarSaldo = async (row: CarteraPreventivaRow, pago: PagoAsociable, documentoDestino: string, monto: number) => {
     const doc = row.cruce_access;
     const key = `${row.llave}:${pago.matching_key}`;
-    setRowSaving(`enviar:${key}`);
-    setEnviarError((prev) => ({ ...prev, [key]: "" }));
+    if (!empezar(`enviar:${key}`)) return;
+    setEnviarError((prev) => ({ ...prev, [key]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/enviar-saldo", {
         method: "POST",
@@ -875,7 +895,7 @@ export default function CarteraPreventivaView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al enviar el saldo");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al enviar el saldo");
       setEnviarOpen((prev) => ({ ...prev, [key]: false }));
       setEnviarDestino((prev) => ({ ...prev, [key]: null }));
       setEnviarDocInput((prev) => ({ ...prev, [key]: "" }));
@@ -889,12 +909,12 @@ export default function CarteraPreventivaView() {
       fetchAsociarData(doc);
       fetchSaldosFavor();
     } catch (err) {
-      setEnviarError((prev) => ({ ...prev, [key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setEnviarError((prev) => ({ ...prev, [key]: avisoDe(err) }));
       // Un rechazo casi siempre significa que este panel está viejo (otra pestaña,
       // o el botón de al lado hace unos segundos). Mismo criterio que handleAsociar.
       fetchAsociarData(doc);
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -916,8 +936,8 @@ export default function CarteraPreventivaView() {
     documentoDestino: string,
     monto: number,
   ) => {
-    setRowSaving(`enviar:${key}`);
-    setEnviarError((prev) => ({ ...prev, [key]: "" }));
+    if (!empezar(`enviar:${key}`)) return;
+    setEnviarError((prev) => ({ ...prev, [key]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/enviar-saldo", {
         method: "POST",
@@ -929,7 +949,7 @@ export default function CarteraPreventivaView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al enviar el saldo");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al enviar el saldo");
       setEnviarOpen((prev) => ({ ...prev, [key]: false }));
       setEnviarDestino((prev) => ({ ...prev, [key]: null }));
       setEnviarDocInput((prev) => ({ ...prev, [key]: "" }));
@@ -940,13 +960,13 @@ export default function CarteraPreventivaView() {
       }));
       fetchSaldosFavor();
     } catch (err) {
-      setEnviarError((prev) => ({ ...prev, [key]: err instanceof Error ? err.message : "Error inesperado" }));
+      setEnviarError((prev) => ({ ...prev, [key]: avisoDe(err) }));
       // Un rechazo casi siempre significa que esta pantalla está vieja (otra
       // pestaña, o el botón de al lado hace unos segundos). Mismo criterio que
       // handleAsociar: releer deja a la vista lo que de verdad hay.
       fetchSaldosFavor();
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -959,8 +979,8 @@ export default function CarteraPreventivaView() {
   // `deshacer_traslado_saldo()` en una sola transacción.
   const handleDeshacerTraslado = async (row: CarteraPreventivaRow, saldo: SaldoFavorRow) => {
     const actionKey = `deshacer:${saldo.id}`;
-    setRowSaving(actionKey);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(actionKey)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/enviar-saldo/deshacer", {
         method: "POST",
@@ -968,14 +988,14 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ saldo_id: saldo.id }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al deshacer el envío");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al deshacer el envío");
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Envío deshecho. La plata volvió a donde estaba." }));
       fetchSaldosFavor();
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
       fetchSaldosFavor();
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1002,8 +1022,8 @@ export default function CarteraPreventivaView() {
 
   const handleCerrarCartera = async (row: CarteraPreventivaRow) => {
     const fecha = cierreFecha[row.llave] || new Date().toISOString().slice(0, 10);
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const valorCuota = parseMonto(cuotaEdits[row.llave] ?? row.valor_cuota);
       const res  = await fetch("/api/cartera-preventiva/overrides", {
@@ -1018,14 +1038,14 @@ export default function CarteraPreventivaView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cerrar la cartera");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al cerrar la cartera");
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Cierre guardado. Se refleja al terminar el recálculo." }));
       setCierreOpen((prev) => ({ ...prev, [row.llave]: false }));
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1033,8 +1053,8 @@ export default function CarteraPreventivaView() {
   // el override (cerrado_manual=false, fecha_pago_manual=null) para que el
   // pipeline la vuelva a poner pendiente en su próxima corrida.
   const handleReabrirCartera = async (row: CarteraPreventivaRow) => {
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/overrides", {
         method: "POST",
@@ -1042,13 +1062,13 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ llave: row.llave, cerrado_manual: false, fecha_pago_manual: null }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al reabrir");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al reabrir");
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Reapertura guardada. Se refleja al terminar el recálculo." }));
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1063,8 +1083,8 @@ export default function CarteraPreventivaView() {
   // por Cartera también traen `pago_confirmado`, pero su cierre vive en un
   // override del que el pipeline es dueño (ver la guarda de la ruta).
   const handleReabrirCuota = async (row: CarteraPreventivaRow) => {
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/reabrir-cuota", {
         method: "POST",
@@ -1072,7 +1092,7 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ llave: row.llave }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al reabrir la cuota");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al reabrir la cuota");
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Cuota reabierta con el Día del Cruce de hoy. Se refleja al terminar el recálculo." }));
       // Seguro y conveniente: al quedar `pago_confirmado` en null el pipeline
       // vuelve a comparar la fila, y desde el 2026-10-01 no reescribe una que
@@ -1080,17 +1100,17 @@ export default function CarteraPreventivaView() {
       // la reapertura sobrevive.
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
-  const handleSaveValorCuota = async (row: CarteraPreventivaRow) => {
+  const handleSaveValorCuota = async (row: CarteraPreventivaRow, opts?: { enLote?: boolean }) => {
     const nuevo = parseMonto(cuotaEdits[row.llave]);
     if (!Number.isFinite(nuevo) || nuevo === row.valor_cuota) return;
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/overrides", {
         method: "POST",
@@ -1098,13 +1118,13 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ llave: row.llave, valor_cuota_manual: nuevo }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al guardar el valor de cuota");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al guardar el valor de cuota");
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Valor de cuota corregido. Se refleja al terminar el recálculo." }));
-      fireTrigger(row.llave);
+      if (!opts?.enLote) fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1115,11 +1135,11 @@ export default function CarteraPreventivaView() {
   // en la otra cuota.
   // Sin validar que la fecha sea futura ni que respete el orden de las demás
   // cuotas: corregir hacia atrás (10/09 → 10/08) es justamente el caso real.
-  const handleSaveFechaVencimiento = async (row: CarteraPreventivaRow) => {
+  const handleSaveFechaVencimiento = async (row: CarteraPreventivaRow, opts?: { enLote?: boolean }) => {
     const nueva = (vencEdits[row.llave] ?? "").trim();
     if (!nueva || nueva === row.fecha_vencimiento) return;
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/overrides", {
         method: "POST",
@@ -1127,13 +1147,13 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ llave: row.llave, fecha_vencimiento_manual: nueva }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al guardar la fecha de vencimiento");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al guardar la fecha de vencimiento");
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Fecha de vencimiento corregida. Se refleja al terminar el recálculo." }));
-      fireTrigger(row.llave);
+      if (!opts?.enLote) fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1145,7 +1165,7 @@ export default function CarteraPreventivaView() {
   // Mismo patrón que valor de cuota y fecha de vencimiento: la app registra la
   // decisión en cartera_preventiva_overrides y el pipeline escribe
   // cartera_preventiva.pago y recalcula `valor a cobrar`. Nunca al revés.
-  const handleSavePago = async (row: CarteraPreventivaRow, valor: string) => {
+  const handleSavePago = async (row: CarteraPreventivaRow, valor: string, opts?: { enLote?: boolean }) => {
     const raw   = valor.trim();
     const nuevo = raw === "" ? null : parseMonto(raw);
     if (nuevo !== null && (!Number.isFinite(nuevo) || nuevo < 0)) return;
@@ -1155,12 +1175,12 @@ export default function CarteraPreventivaView() {
     if (nuevo !== null && nuevo > row.valor_cuota) {
       setRowError((prev) => ({
         ...prev,
-        [row.llave]: `El abono no puede superar el valor de la cuota (${fmtMonto(row.valor_cuota)}).`,
+        [row.llave]: avisoUsuario(`El abono no puede superar el valor de la cuota (${fmtMonto(row.valor_cuota)}).`, "Corrige el abono y vuelve a guardarlo."),
       }));
       return;
     }
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/overrides", {
         method: "POST",
@@ -1168,7 +1188,7 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ llave: row.llave, pago_manual: nuevo }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al guardar el abono");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al guardar el abono");
       setRowMessage((prev) => ({
         ...prev,
         [row.llave]: nuevo === null
@@ -1178,18 +1198,18 @@ export default function CarteraPreventivaView() {
       // Sin matchingKey: es una llave de CUOTA, no de pago — mandarla como
       // matchingKey haría que cruzar.py buscara un pago inexistente y no
       // recalculara nada.
-      fireTrigger(row.llave);
+      if (!opts?.enLote) fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
   const handleToggleUltimaCuota = async (row: CarteraPreventivaRow) => {
     const nuevoValor = !ultimaCuotaLlaves.has(row.llave);
-    setRowSaving(row.llave);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(row.llave)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/overrides", {
         method: "POST",
@@ -1197,7 +1217,7 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ llave: row.llave, es_ultima_cuota: nuevoValor }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al guardar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al guardar");
       setUltimaCuotaLlaves((prev) => {
         const next = new Set(prev);
         if (nuevoValor) next.add(row.llave); else next.delete(row.llave);
@@ -1206,9 +1226,9 @@ export default function CarteraPreventivaView() {
       setRowMessage((prev) => ({ ...prev, [row.llave]: nuevoValor ? "Marcada como última cuota. Se refleja al terminar el recálculo." : "Desmarcada. Se refleja al terminar el recálculo." }));
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1217,8 +1237,8 @@ export default function CarteraPreventivaView() {
   // acá solo se decrementa el disponible local para feedback inmediato.
   const handleAsociarSaldo = async (row: CarteraPreventivaRow, saldo: SaldoFavorRow, monto: number) => {
     const actionKey = `saldo:${saldo.id}:${row.llave}`;
-    setRowSaving(actionKey);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(actionKey)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/asociar-saldo", {
         method: "POST",
@@ -1226,7 +1246,7 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ saldo_id: saldo.id, llave: row.llave, monto }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al asociar el saldo");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al asociar el saldo");
       setSaldosFavor((prev) => prev
         .map((s) => s.id === saldo.id ? { ...s, disponible: s.disponible - monto } : s)
         .filter((s) => s.disponible > 0.01));
@@ -1234,9 +1254,9 @@ export default function CarteraPreventivaView() {
       fetchSaldosFavor();
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1244,14 +1264,14 @@ export default function CarteraPreventivaView() {
   const cargarAsociaciones = async (row: CarteraPreventivaRow) => {
     if (descartarData[row.llave]) return;
     setDescartarLoading((prev) => ({ ...prev, [row.llave]: true }));
-    setDescartarError((prev) => ({ ...prev, [row.llave]: "" }));
+    setDescartarError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch(`/api/cartera-preventiva/asociaciones?llave=${encodeURIComponent(row.llave)}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cargar pagos asociados");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al cargar pagos asociados");
       setDescartarData((prev) => ({ ...prev, [row.llave]: json.data || [] }));
     } catch (err) {
-      setDescartarError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setDescartarError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
       setDescartarLoading((prev) => ({ ...prev, [row.llave]: false }));
     }
@@ -1289,9 +1309,9 @@ export default function CarteraPreventivaView() {
     const asociaciones = descartarData[row.llave] || [];
     if (asociaciones.length === 0) return;
     const fecha = cierreFecha[row.llave] || new Date().toISOString().slice(0, 10);
-    setRowSaving(`dycerrar:${row.llave}`);
-    setRowError((prev) => ({ ...prev, [row.llave]: "" }));
-    setDescartarError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(`dycerrar:${row.llave}`)) return;
+    setRowError((prev) => ({ ...prev, [row.llave]: null }));
+    setDescartarError((prev) => ({ ...prev, [row.llave]: null }));
     let sueltos = 0;
     try {
       for (const asociacion of asociaciones) {
@@ -1309,7 +1329,7 @@ export default function CarteraPreventivaView() {
           }),
         });
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Error al descartar el pago");
+        if (!res.ok) throw errorDeRespuesta(res, json, "Error al descartar el pago");
         sueltos++;
         setDescartarData((prev) => ({ ...prev, [row.llave]: (prev[row.llave] || []).filter((a) => a.id !== asociacion.id) }));
       }
@@ -1327,7 +1347,7 @@ export default function CarteraPreventivaView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cerrar la cartera");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al cerrar la cartera");
       setRowMessage((prev) => ({
         ...prev,
         [row.llave]: `${sueltos} pago(s) descartado(s) y cierre guardado. Se refleja al terminar el recálculo.`,
@@ -1336,7 +1356,7 @@ export default function CarteraPreventivaView() {
       fetchSaldosFavor();
       fireTrigger(row.llave);
     } catch (err) {
-      setRowError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setRowError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
       // Si alcanzó a soltar algo, esa plata ya se movió: hay que refrescar el
       // ledger y recalcular igual, aunque el cierre no se haya escrito.
       if (sueltos > 0) {
@@ -1344,13 +1364,13 @@ export default function CarteraPreventivaView() {
         fireTrigger(row.llave);
       }
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
   const handleDescartarPago = async (row: CarteraPreventivaRow, asociacion: AsociacionRow) => {
-    setRowSaving(`descarte:${asociacion.id}`);
-    setDescartarError((prev) => ({ ...prev, [row.llave]: "" }));
+    if (!empezar(`descarte:${asociacion.id}`)) return;
+    setDescartarError((prev) => ({ ...prev, [row.llave]: null }));
     try {
       const res  = await fetch("/api/cartera-preventiva/descartar-pago", {
         method: "POST",
@@ -1366,15 +1386,15 @@ export default function CarteraPreventivaView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descartar el pago");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al descartar el pago");
       setDescartarData((prev) => ({ ...prev, [row.llave]: (prev[row.llave] || []).filter((a) => a.id !== asociacion.id) }));
       setRowMessage((prev) => ({ ...prev, [row.llave]: "Pago descartado. La cuota vuelve a pendiente al terminar el recálculo." }));
       fetchSaldosFavor();
       fireTrigger(row.llave);
     } catch (err) {
-      setDescartarError((prev) => ({ ...prev, [row.llave]: err instanceof Error ? err.message : "Error inesperado" }));
+      setDescartarError((prev) => ({ ...prev, [row.llave]: avisoDe(err) }));
     } finally {
-      setRowSaving(null);
+      terminar();
     }
   };
 
@@ -1385,11 +1405,11 @@ export default function CarteraPreventivaView() {
     const doc = documento.trim();
     if (!doc) { setAgregarInscripciones([]); setAgregarEnCartera([]); return; }
     setAgregarBuscando(true);
-    setAgregarError("");
+    setAgregarError(null);
     try {
       const res  = await fetch(`/api/cartera-preventiva/cuota?documento=${encodeURIComponent(doc)}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al buscar inscripciones");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al buscar inscripciones");
       setAgregarInscripciones(json.inscripciones || []);
       setAgregarEnCartera(json.en_cartera || []);
       setAgregarForm((prev) => ({
@@ -1402,7 +1422,7 @@ export default function CarteraPreventivaView() {
         sistema_financiero: json.prefill?.sistema_financiero || prev.sistema_financiero,
       }));
     } catch (err) {
-      setAgregarError(err instanceof Error ? err.message : "Error inesperado");
+      setAgregarError(avisoDe(err));
     } finally {
       setAgregarBuscando(false);
     }
@@ -1410,7 +1430,7 @@ export default function CarteraPreventivaView() {
 
   const handleAgregarCuota = async () => {
     setAgregarGuardando(true);
-    setAgregarError("");
+    setAgregarError(null);
     try {
       const res  = await fetch("/api/cartera-preventiva/cuota", {
         method: "POST",
@@ -1418,7 +1438,7 @@ export default function CarteraPreventivaView() {
         body: JSON.stringify({ ...agregarForm, valor_cuota: parseMonto(agregarForm.valor_cuota) }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al crear la cuota");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al crear la cuota");
       setAgregarMessage(`Cuota ${json.llave} creada. Reprocesando el cruce…`);
       setAgregarOpen(false);
       setAgregarForm({
@@ -1430,7 +1450,7 @@ export default function CarteraPreventivaView() {
       fetchData(page);
       fireTrigger();
     } catch (err) {
-      setAgregarError(err instanceof Error ? err.message : "Error inesperado");
+      setAgregarError(avisoDe(err));
     } finally {
       setAgregarGuardando(false);
     }
@@ -1455,7 +1475,7 @@ export default function CarteraPreventivaView() {
   // de asociaciones, que no cambia al cerrar).
   const handleCerrarDia = async () => {
     setCerrandoDia(true);
-    setCerrarDiaError("");
+    setCerrarDiaError(null);
     setCerrarDiaMessage("");
     try {
       const res  = await fetch("/api/cartera-preventiva/cerrar-dia", {
@@ -1467,7 +1487,7 @@ export default function CarteraPreventivaView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cerrar la cartera del día");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al cerrar la cartera del día");
       const partes = [`Se cerraron ${json.cerradas} cuota(s) cruzada(s) ${cierreDiaLabel}.`];
       if (json.saltadas > 0) partes.push(`${json.saltadas} ya estaban cerradas o sin pago identificado.`);
       if (json.errores?.length) partes.push(`Con errores: ${json.errores.join(" · ")}`);
@@ -1475,7 +1495,7 @@ export default function CarteraPreventivaView() {
       setCerrarDiaOpen(false);
       fetchData(page);
     } catch (err) {
-      setCerrarDiaError(err instanceof Error ? err.message : "Error inesperado");
+      setCerrarDiaError(avisoDe(err));
     } finally {
       setCerrandoDia(false);
     }
@@ -1486,12 +1506,12 @@ export default function CarteraPreventivaView() {
   const handleActivarCartera = async () => {
     if (!confirm(`¿Activar la cartera nueva (${stagingCount.toLocaleString("es-CO")} cuotas)? La versión activa actual se archivará. Esta acción es irreversible desde esta pantalla.`)) return;
     setActivando(true);
-    setActivarError("");
+    setActivarError(null);
     setActivarMessage("");
     try {
       const res  = await fetch("/api/cartera-preventiva/activar", { method: "POST" });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al activar la cartera");
+      if (!res.ok) throw errorDeRespuesta(res, json, "Error al activar la cartera");
       setActivarMessage("Cambiando la versión de la cartera...");
       // §3: esperar a que el swap termine de verdad antes de recargar. Sin esto el
       // banner se quedaba pegado en "Actualizando la vista…" con datos de la versión
@@ -1512,7 +1532,7 @@ export default function CarteraPreventivaView() {
       // El cruce hay que rehacerlo sobre la cartera nueva: era uno de los 3 huecos (§3).
       fireTrigger();
     } catch (err) {
-      setActivarError(err instanceof Error ? err.message : "Error inesperado");
+      setActivarError(avisoDe(err));
     } finally {
       setActivando(false);
     }
@@ -1638,8 +1658,55 @@ export default function CarteraPreventivaView() {
   // el badge del reproceso y los mensajes): no son acciones, son lo que le dice al
   // área que en esa fila hay trabajo, y se quedan en la celda — detrás de un clic
   // nadie las ve pasando la tabla.
+  // 🔵 Las tres casillas de la tabla (vence, valor de cuota, abono) NO se bloquean
+  // mientras recalcula: lo que se corrige en ese rato queda EN ESPERA —se ve en la
+  // casilla, no se guarda— y al terminar el recálculo se manda todo junto, con UN
+  // solo recálculo al final (pedido del usuario, 2/12/2026). Las acciones del cajón
+  // sí se bloquean: mueven plata y se deciden sobre números que el recálculo cambia.
+  // ⚠️ Lo en espera vive solo en esta pantalla: se avisa antes de salir.
+  type CambioEnEspera = { tipo: "venc" | "cuota" | "pago"; llave: string; valor?: string };
+  const [enEspera, setEnEspera] = useState<Record<string, CambioEnEspera>>({});
+  const loteRef = useRef(false);
+  const guardarOEsperar = (cambio: CambioEnEspera, row: CarteraPreventivaRow) => {
+    if (ocupado) {
+      setEnEspera((prev) => ({ ...prev, [`${cambio.tipo}:${cambio.llave}`]: cambio }));
+      return;
+    }
+    if (cambio.tipo === "venc") handleSaveFechaVencimiento(row);
+    else if (cambio.tipo === "cuota") handleSaveValorCuota(row);
+    else handleSavePago(row, cambio.valor ?? "");
+  };
+  const nEnEspera = Object.keys(enEspera).length;
+  useEffect(() => {
+    if (reprocesando || rowSaving !== null || loteRef.current || nEnEspera === 0) return;
+    loteRef.current = true;
+    const cambios = Object.values(enEspera);
+    (async () => {
+      setEnEspera({});
+      for (const c of cambios) {
+        // La fila RECIÉN leída, no la del clic: el recálculo que se estaba esperando
+        // pudo haberle cambiado el valor guardado contra el que se compara.
+        const row = data.find((r) => r.llave === c.llave);
+        if (!row) continue;
+        if (c.tipo === "venc") await handleSaveFechaVencimiento(row, { enLote: true });
+        else if (c.tipo === "cuota") await handleSaveValorCuota(row, { enLote: true });
+        else await handleSavePago(row, c.valor ?? "", { enLote: true });
+      }
+      loteRef.current = false;
+      fireTrigger();
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reprocesando, rowSaving, nEnEspera]);
+  useEffect(() => {
+    if (nEnEspera === 0) return;
+    const avisar = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", avisar);
+    return () => window.removeEventListener("beforeunload", avisar);
+  }, [nEnEspera]);
+
   const accionesDe = (row: CarteraPreventivaRow, d: FilaDerivada) => {
-    const acciones: { key: string; label: string; onClick: () => void; className: string; title?: string }[] = [];
+    // `guarda`: el botón escribe al apretarlo (los demás solo abren su panel, cuyo Confirmar ya se bloquea).
+    const acciones: { key: string; label: string; onClick: () => void; className: string; title?: string; guarda?: boolean }[] = [];
     if (d.pendiente && row.valor_pago == null) acciones.push({
       key: "cierre",
       label: cierreOpen[row.llave] ? "Ocultar cierre" : "Marcar pagada por Cartera",
@@ -1670,6 +1737,7 @@ export default function CarteraPreventivaView() {
       key: "ultima",
       label: ultimaCuotaLlaves.has(row.llave) ? "✓ Última cuota" : "Es la última cuota",
       onClick: () => handleToggleUltimaCuota(row),
+      guarda: true,
       className: "text-indigo-700",
       title: "Marca que esta es la última cuota de la inscripción (modo B): un sobrante pasa a excedente final, un faltante se condona hasta $50k",
     });
@@ -1677,6 +1745,7 @@ export default function CarteraPreventivaView() {
       key: "reabrir",
       label: "Reabrir",
       onClick: () => d.cierrePorCartera ? handleReabrirCartera(row) : handleReabrirCuota(row),
+      guarda: true,
       className: "text-slate-700",
       title: d.cierrePorCartera
         ? "Deshace el cierre manual — la cuota vuelve a pendiente en el próximo cruce"
@@ -1715,721 +1784,473 @@ export default function CarteraPreventivaView() {
     if (doc && !asociarData[doc]) await fetchAsociarData(doc);
   };
 
+  // La marca azul que se DESLIZA hasta la cuota abierta (lienzo, Cartera): se mueve
+  // por el DOM, sin estado, para no pintar la tabla entera en cada cambio de cuota.
+  useEffect(() => {
+    const marca = marcaRef.current;
+    const cuerpo = cuerpoRef.current;
+    if (!marca || !cuerpo) return;
+    const fila = cajonLlave ? cuerpo.querySelector<HTMLElement>(`[data-llave="${CSS.escape(cajonLlave)}"]`) : null;
+    if (!fila) { marca.style.opacity = "0"; return; }
+    marca.style.opacity = "1";
+    marca.style.transform = `translateY(${fila.offsetTop}px)`;
+    marca.style.height = `${fila.offsetHeight}px`;
+  }, [cajonLlave, data]);
+
+  // ── Rediseño (lienzo «5 · Cartera») ─────────────────────────────────────────
+  const SVG = { fill: "none", stroke: "currentColor", strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+  const LAPIZ = <svg width="13" height="13" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>;
+  const CHECK = <svg width="14" height="14" viewBox="0 0 24 24" strokeWidth={2.6} {...SVG}><path d="M20 6 9 17l-5-5" /></svg>;
+  const EQUIS = <svg width="12" height="12" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="M6 6l12 12M18 6 6 18" /></svg>;
+
+  // La bandeja por estado. Cada carpeta es una combinación de los filtros de siempre
+  // (estado, diferencia, pago sin aplicar): elegir una apaga las otras dos, para que
+  // las carpetas no se pisen. Los filtros de abajo siguen sumándose encima.
+  const BANDEJAS: { k: string; nombre: string; punto: string; estado: string; dif: string; psa: boolean }[] = [
+    { k: "todas", nombre: "Todas", punto: "todas", estado: "todas", dif: "", psa: false },
+    { k: "falta", nombre: "Le falta plata", punto: "falta", estado: "todas", dif: "falta", psa: false },
+    { k: "sobra", nombre: "Le sobra plata", punto: "sobra", estado: "todas", dif: "sobra", psa: false },
+    { k: "psa", nombre: "Pago sin aplicar", punto: "psa", estado: "todas", dif: "", psa: true },
+    { k: "pendiente", nombre: "Sin pago identificado", punto: "sinpago", estado: "pendiente", dif: "", psa: false },
+    { k: "resuelta", nombre: "Resueltas", punto: "pagada", estado: "resuelta", dif: "", psa: false },
+    { k: "cerrada", nombre: "Cerradas", punto: "cerrada", estado: "cerrada", dif: "", psa: false },
+  ];
+  const bandejaActual = BANDEJAS.find((b) => b.estado === estado && b.dif === diferencia && b.psa === pagoSinAplicar)?.k ?? "";
+  const irBandeja = (b: (typeof BANDEJAS)[number]) => { setEstado(b.estado); setDiferencia(b.dif); setPagoSinAplicar(b.psa); setPage(1); };
+
+  const hoy = diaColombia(0);
+  const ayer = diaColombia(-1);
+  const diaSel = !cruceFrom && !cruceTo ? "" : cruceFrom === hoy && cruceTo === hoy ? "hoy" : cruceFrom === ayer && cruceTo === ayer ? "ayer" : "otro";
+
+  const nomMedio = (v: string) => medios.find((m) => m.value === v)?.label ?? v;
+  const activos: { txt: string; quitar: () => void }[] = [];
+  if (medioPago) activos.push({ txt: `Medio de pago: ${nomMedio(medioPago)}`, quitar: () => { setMedioPago(""); setWompiTipo(""); setPage(1); } });
+  if (wompiTipo && medioPago === "WOMPI%") activos.push({ txt: `WOMPI: ${wompiTipo === "automatico" ? "automáticos" : "manuales"}`, quitar: () => { setWompiTipo(""); setPage(1); } });
+  if (vencFrom || vencTo) activos.push({ txt: `Vence ${vencFrom ? `desde ${vencFrom} ` : ""}${vencTo ? `hasta ${vencTo}` : ""}`, quitar: () => { setVencFrom(""); setVencTo(""); setPage(1); } });
+  if (payFrom || payTo) activos.push({ txt: `Pago ${payFrom ? `desde ${payFrom} ` : ""}${payTo ? `hasta ${payTo}` : ""}`, quitar: () => { setPayFrom(""); setPayTo(""); setPage(1); } });
+  if (diaSel === "otro") activos.push({ txt: `Día del cruce ${cruceFrom ? `desde ${cruceFrom} ` : ""}${cruceTo ? `hasta ${cruceTo}` : ""}`, quitar: () => { setCruceFrom(""); setCruceTo(""); setPage(1); } });
+  if (pagoParcial) activos.push({ txt: "Solo pago parcial", quitar: () => { setPagoParcial(false); setPage(1); } });
+  if (conNotificacion) activos.push({ txt: "Con notificación de pago de más", quitar: () => { setConNotificacion(false); setPage(1); } });
+  if (multiCuota) activos.push({ txt: "Inscripciones con varias cuotas", quitar: () => { setMultiCuota(false); setPage(1); } });
+  const limpiar = () => {
+    setSearch(""); setEstado("todas"); setVencFrom(""); setVencTo(""); setPagoParcial(false); setMedioPago(""); setPayFrom(""); setPayTo("");
+    setCruceFrom(""); setCruceTo(""); setConNotificacion(false); setMultiCuota(false); setPagoSinAplicar(false); setDiferencia(""); setWompiTipo(""); setPage(1);
+  };
+  const SENALES: { nombre: string; on: boolean; cambiar: () => void }[] = [
+    { nombre: "Solo pago parcial", on: pagoParcial, cambiar: () => { setPagoParcial(!pagoParcial); setPage(1); } },
+    { nombre: "Con notificación de pago de más", on: conNotificacion, cambiar: () => { setConNotificacion(!conNotificacion); setPage(1); } },
+    { nombre: "Inscripciones con varias cuotas", on: multiCuota, cambiar: () => { setMultiCuota(!multiCuota); setPage(1); } },
+  ];
+
+  const desde = Math.max(1, Math.min(page - 2, Math.max(1, totalPages - 4)));
+  const paginas = Array.from({ length: Math.min(5, Math.max(totalPages, 1)) }, (_, i) => desde + i).filter((n) => n <= Math.max(totalPages, 1));
+
+  const soltarEdicion = (tipo: "venc" | "cuota" | "pago", llave: string) => {
+    setEditando(null);
+    const quitar = (prev: Record<string, string>) => { const n = { ...prev }; delete n[llave]; return n; };
+    if (tipo === "venc") setVencEdits(quitar);
+    else if (tipo === "cuota") setCuotaEdits(quitar);
+    else setPagoEdits(quitar);
+  };
+
   return (
-    // 🔴 El cajón es una COLUMNA de este flex, igual que la barra lateral del
-    // shell (`shrink-0 sticky top-0 h-screen`): EMPUJA la tabla en vez de taparla.
-    // El borde derecho es justo donde vive la columna Acciones, así que un panel
-    // encima cubriría el botón de todas las demás filas y no se podría cambiar de
-    // cuota sin cerrarlo — que es lo que este cajón existe para permitir.
-    <div className="flex min-h-screen">
-      <div className="flex-1 min-w-0 p-5 pb-8 space-y-4">
-        {reprocesoBadge}
-        <div className={`${PANEL} animate-slide-down px-6 py-4 flex items-center justify-between flex-wrap gap-3`}>
-          <h1 className="text-lg font-semibold text-gray-900">Cartera Preventiva</h1>
-          <div className="flex items-center gap-2 flex-wrap">
-            <BuscarArchivosButton onDone={async () => { await fetchData(page); return fetchStagingStatus(); }} />
-            <button
-              onClick={() => setAgregarOpen(true)}
-              className="flex items-center gap-1.5 border border-black/10 text-brand-700 text-sm px-3.5 py-1.5 rounded-full hover:bg-brand-50 active:scale-95 transition-all duration-200 ease-(--ease-spring)"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-              </svg>
-              Agregar cuota
-            </button>
-            <button
-              onClick={() => { setCerrarDiaOpen(true); setCerrarDiaMessage(""); setCerrarDiaError(""); }}
-              disabled={cerrandoDia}
-              title={`Pasa valor_pago a pago en las cuotas cruzadas ${cierreDiaLabel} que coincidan con los filtros de la vista`}
-              className="flex items-center gap-1.5 bg-slate-700 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-slate-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-              </svg>
-              {cerrandoDia ? "Cerrando..." : "Cerrar Cartera"}
-            </button>
-          </div>
-        </div>
-
-        {(cerrarDiaMessage || cerrarDiaError) && (
-          <div className={`text-sm rounded-xl px-3.5 py-2 border ${cerrarDiaError ? "text-red-600 bg-red-50 border-red-200/80" : "text-green-700 bg-green-50 border-green-200/80"}`}>
-            {cerrarDiaError || cerrarDiaMessage}
-          </div>
-        )}
-
-        {/* §2.2: confirmación obligatoria, sin deshacer. */}
-        {cerrarDiaOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4" onClick={() => !cerrandoDia && setCerrarDiaOpen(false)}>
-            <div className={`${PANEL} animate-pop-in max-w-md w-full p-6 space-y-3`} onClick={(e) => e.stopPropagation()}>
-              <h2 className="text-base font-semibold text-gray-900">
-                ¿Estás seguro de cerrar la cartera cruzada {cierreDiaLabel}?
-              </h2>
-              <p className="text-sm text-gray-600">
-                Se marcarán como cobradas las cuotas cruzadas <span className="font-medium">{cierreDiaLabel}</span> que
-                coincidan con los filtros puestos en la vista (<span className="font-medium">{total.toLocaleString("es-CO")}</span> en
-                pantalla): el valor identificado pasa a la columna <span className="font-medium">Pago</span> y
-                lo que falte queda a la vista en <span className="font-medium">Valor a Cobrar</span>.
-              </p>
-              <p className="text-xs text-gray-500">
-                No se puede deshacer desde esta pantalla. Las cuotas ya cerradas y las que no tienen
-                pago identificado se saltan solas —así que el número final puede ser menor, y darle
-                dos veces no hace daño.
-              </p>
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  onClick={() => setCerrarDiaOpen(false)}
-                  disabled={cerrandoDia}
-                  className="text-sm px-3.5 py-1.5 rounded-full border border-gray-300 text-gray-600 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={handleCerrarDia}
-                  disabled={cerrandoDia}
-                  className="text-sm px-3.5 py-1.5 rounded-full bg-slate-700 text-white hover:bg-slate-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                >
-                  {cerrandoDia ? "Cerrando..." : "Confirmar"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {agregarMessage && (
-          <div className="text-sm text-green-700 bg-green-50 border border-green-200/80 rounded-xl px-3.5 py-2">
-            {agregarMessage}
-          </div>
-        )}
-
-        {/* §1: crear a mano una cuota que no vino en el Excel. */}
-        {agregarOpen && (
-          <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 px-4 py-10 overflow-y-auto" onClick={() => !agregarGuardando && setAgregarOpen(false)}>
-            <div className={`${PANEL} animate-pop-in max-w-lg w-full p-6 space-y-3`} onClick={(e) => e.stopPropagation()}>
-              <h2 className="text-base font-semibold text-gray-900">Agregar cuota</h2>
-              <p className="text-xs text-gray-500">
-                Para cuotas que deberían estar en la cartera y no vinieron en el Excel. El pago de esa
-                persona no se pierde: en cuanto exista la cuota, el reproceso lo aplica en cuanto termina.
-              </p>
-
-              <div className="space-y-2.5">
-                <div>
-                  <label className="block text-xs font-medium text-gray-600 mb-1">Documento *</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={agregarForm.cruce_access}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, cruce_access: e.target.value }))}
-                      onBlur={(e) => buscarInscripciones(e.target.value)}
-                      placeholder="Documento del deudor"
-                      className={`flex-1 ${INPUT}`}
-                    />
-                    <button
-                      onClick={() => buscarInscripciones(agregarForm.cruce_access)}
-                      disabled={agregarBuscando || !agregarForm.cruce_access.trim()}
-                      className="text-sm px-3 py-1.5 rounded-xl border border-gray-300 text-gray-600 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50 whitespace-nowrap"
-                    >
-                      {agregarBuscando ? "Buscando..." : "Buscar"}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-gray-600 mb-1">Inscripción (INCP) *</label>
-                  {agregarInscripciones.length > 0 ? (
-                    <select
-                      value={agregarForm.inscrip}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, inscrip: e.target.value }))}
-                      className={`w-full ${INPUT}`}
-                    >
-                      <option value="" className="text-gray-900">Elige una inscripción...</option>
-                      {agregarInscripciones.map((i) => (
-                        <option key={i} value={i} className="text-gray-900">
-                          {i}{agregarEnCartera.includes(i) ? " — ya está en cartera" : " — solo en el Excel de inscripciones"}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      value={agregarForm.inscrip}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, inscrip: e.target.value }))}
-                      placeholder="Busca el documento para elegir, o escríbela"
-                      className={`w-full ${INPUT}`}
-                    />
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-medium text-gray-600 mb-1">Fecha de vencimiento *</label>
-                    <input
-                      type="date"
-                      value={agregarForm.fecha_vencimiento}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, fecha_vencimiento: e.target.value }))}
-                      className={`w-full ${INPUT}`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-gray-600 mb-1">Valor de la cuota *</label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={agregarForm.valor_cuota}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, valor_cuota: e.target.value }))}
-                      onBlur={(e) => setAgregarForm((p) => ({ ...p, valor_cuota: formatMonto(e.target.value) }))}
-                      className={`w-full ${INPUT}`}
-                    />
-                  </div>
-                </div>
-
-                {agregarForm.fecha_vencimiento && (
-                  <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1.5">
-                    La fecha de vencimiento define el orden de cobro: una fecha vieja hace que esta
-                    cuota se cobre <span className="font-medium">antes</span> que las que ya estaban pendientes.
-                  </p>
-                )}
-
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-medium text-gray-600 mb-1">Cliente</label>
-                    <input type="text" value={agregarForm.cliente}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, cliente: e.target.value }))}
-                      className={`w-full ${INPUT}`} />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-gray-600 mb-1">Programa</label>
-                    <input type="text" value={agregarForm.programa}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, programa: e.target.value }))}
-                      className={`w-full ${INPUT}`} />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-gray-600 mb-1">Correo</label>
-                    <input type="text" value={agregarForm.correo}
-                      onChange={(e) => setAgregarForm((p) => ({ ...p, correo: e.target.value }))}
-                      className={`w-full ${INPUT}`} />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-xs font-medium text-gray-600 mb-1">Moneda</label>
-                      <input type="text" value={agregarForm.moneda}
-                        onChange={(e) => setAgregarForm((p) => ({ ...p, moneda: e.target.value }))}
-                        className={`w-full ${INPUT}`} />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-gray-600 mb-1">Sist. Fin.</label>
-                      <input type="text" value={agregarForm.sistema_financiero}
-                        onChange={(e) => setAgregarForm((p) => ({ ...p, sistema_financiero: e.target.value }))}
-                        className={`w-full ${INPUT}`} />
-                    </div>
-                  </div>
-                </div>
-
-                {agregarInscripciones.length > 1 && (
-                  <p className="text-[11px] text-gray-500">
-                    Ojo: si esta persona queda con dos inscripciones debiendo, el sistema deja de
-                    aplicarle los pagos automáticamente y pasan a asociación manual. Es a propósito,
-                    para que la plata no caiga en la inscripción equivocada.
-                  </p>
-                )}
-                <p className="text-[11px] text-gray-400">
-                  Al hacer &quot;Cargar Cartera&quot; esta cuota no se recrea: se archiva con la versión, como
-                  cualquier otra. Si sigue faltando, se vuelve a crear.
-                </p>
-              </div>
-
-              {agregarError && <p className="text-xs text-red-600">{agregarError}</p>}
-
-              <div className="flex justify-end gap-2 pt-1">
-                <button
-                  onClick={() => setAgregarOpen(false)}
-                  disabled={agregarGuardando}
-                  className="text-sm px-3.5 py-1.5 rounded-full border border-gray-300 text-gray-600 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                >
-                  Cancelar
-                </button>
-                <button
-                  onClick={handleAgregarCuota}
-                  disabled={
-                    agregarGuardando ||
-                    !agregarForm.cruce_access.trim() ||
-                    !agregarForm.inscrip.trim() ||
-                    !agregarForm.fecha_vencimiento ||
-                    !(parseMonto(agregarForm.valor_cuota) > 0)
-                  }
-                  className="text-sm px-3.5 py-1.5 rounded-full bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                >
-                  {agregarGuardando ? "Creando..." : "Crear cuota"}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {stagingCount > 0 && (
-          <div className="animate-slide-down bg-amber-50 border border-amber-200/80 rounded-2xl px-6 py-3.5 flex items-center justify-between flex-wrap gap-3">
+    // 🔴 El cajón es una COLUMNA de este flex (Invariantes 6.11): EMPUJA la tabla en
+    // vez de taparla.
+    <div className="rd-cartera">
+      <div className="wrap">
+        <div className="page">
+          {reprocesoBadge}
+          <div className="head">
             <div>
-              <p className="text-sm font-medium text-amber-900">
-                Hay una cartera nueva pendiente de cargar ({stagingCount.toLocaleString("es-CO")} cuotas)
-              </p>
-              <p className="text-xs text-amber-700 mt-0.5">Al activarla, la versión actual se archiva. Es irreversible desde esta pantalla — verifica antes de confirmar.</p>
-              {activarMessage && <p className="text-xs text-green-700 mt-1">{activarMessage}</p>}
-              {activarError && <p className="text-xs text-red-600 mt-1">{activarError}</p>}
+              <h1>Cartera</h1>
+              <p className="lede">El estado de cobro de cada cuota. Abre una cuota para asociarle plata, cerrarla o corregirla.</p>
             </div>
-            <button
-              onClick={handleActivarCartera}
-              disabled={activando}
-              className="text-sm px-3.5 py-1.5 rounded-full bg-amber-600 text-white hover:bg-amber-700 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50 whitespace-nowrap"
-            >
-              {activando ? "Activando..." : "Cargar Cartera"}
-            </button>
-          </div>
-        )}
-
-        <div className={`${PANEL} animate-fade-in [animation-delay:60ms] px-6 py-4 space-y-3`}>
-          <div className="flex gap-3 flex-wrap items-center">
-            <div className="relative w-80">
-              <svg className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z" />
-              </svg>
-              <input
-                type="text"
-                placeholder="Buscar por documento, cliente, INCP o VAL..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className={`w-full ${INPUT} rounded-full pl-9 pr-3.5`}
-              />
-            </div>
-            <select
-              value={estado}
-              onChange={(e) => { setEstado(e.target.value); setPage(1); }}
-              className={INPUT}
-            >
-              <option value="todas" className="text-gray-900">Todas</option>
-              <option value="pendiente" className="text-gray-900">Pendiente</option>
-              <option value="resuelta" className="text-gray-900">Resuelta</option>
-              <option value="cerrada" className="text-gray-900">Cerradas</option>
-            </select>
-            <select
-              value={medioPago}
-              onChange={(e) => {
-                setMedioPago(e.target.value);
-                if (e.target.value !== "WOMPI%") setWompiTipo("");
-                setPage(1);
-              }}
-              className={INPUT}
-            >
-              <option value="" className="text-gray-900">Todos los medios de pago</option>
-              {medios.map((m) => (
-                <option key={m.value} value={m.value} className="text-gray-900">{m.label}</option>
-              ))}
-            </select>
-            <select
-              value={wompiTipo}
-              onChange={(e) => { setWompiTipo(e.target.value); setPage(1); }}
-              disabled={medioPago !== "WOMPI%"}
-              className={`${INPUT} disabled:opacity-40 disabled:cursor-not-allowed`}
-            >
-              <option value="" className="text-gray-900">Todos (Wompi)</option>
-              <option value="automatico" className="text-gray-900">Automáticos</option>
-              <option value="manual" className="text-gray-900">Manuales</option>
-            </select>
-            {/* Diferencia: el umbral de "le falta plata" depende de la moneda de la
-                cuota (ver lib/carteraDiferencia.ts). Cada cuota que califica baja con
-                sus líneas derivadas pegadas debajo, aunque esas no califiquen solas. */}
-            <select
-              value={diferencia}
-              onChange={(e) => { setDiferencia(e.target.value); setPage(1); }}
-              className={INPUT}
-              title="Le falta plata: deuda de $50.000 o más (15 USD o más en cuotas en dólares). Le sobra plata: diferencia de $1 en adelante."
-            >
-              <option value="" className="text-gray-900">Cualquier diferencia</option>
-              <option value="falta" className="text-gray-900">Le falta plata</option>
-              <option value="sobra" className="text-gray-900">Le sobra plata</option>
-            </select>
-          </div>
-
-          <div className="flex gap-6 flex-wrap text-sm text-gray-600 items-center">
-            <div className="flex items-center gap-2">
-              <span className="font-medium">Fecha Vencimiento</span>
-              <input type="date" value={vencFrom} onChange={(e) => { setVencFrom(e.target.value); setPage(1); }}
-                className={`${INPUT} py-1`} />
-              <span>→</span>
-              <input type="date" value={vencTo} onChange={(e) => { setVencTo(e.target.value); setPage(1); }}
-                className={`${INPUT} py-1`} />
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="font-medium">Fecha Pago</span>
-              <input type="date" value={payFrom} onChange={(e) => { setPayFrom(e.target.value); setPage(1); }}
-                className={`${INPUT} py-1`} />
-              <span>→</span>
-              <input type="date" value={payTo} onChange={(e) => { setPayTo(e.target.value); setPage(1); }}
-                className={`${INPUT} py-1`} />
-            </div>
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={pagoParcial}
-                onChange={(e) => { setPagoParcial(e.target.checked); setPage(1); }}
-                className="rounded border-gray-300 text-brand-600 focus:ring-brand-500/50"
-              />
-              <span className="font-medium">Solo pago parcial</span>
-            </label>
-            <div className="flex items-center gap-2">
-              <span className="font-medium">Día del Cruce</span>
-              <input type="date" value={cruceFrom} onChange={(e) => { setCruceFrom(e.target.value); setPage(1); }}
-                className={`${INPUT} py-1`} />
-              <span>→</span>
-              <input type="date" value={cruceTo} onChange={(e) => { setCruceTo(e.target.value); setPage(1); }}
-                className={`${INPUT} py-1`} />
-            </div>
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={conNotificacion}
-                onChange={(e) => { setConNotificacion(e.target.checked); setPage(1); }}
-                className="rounded border-gray-300 text-brand-600 focus:ring-brand-500/50"
-              />
-              <span className="font-medium">Con notificación de pago de más</span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={multiCuota}
-                onChange={(e) => { setMultiCuota(e.target.checked); setPage(1); }}
-                className="rounded border-gray-300 text-brand-600 focus:ring-brand-500/50"
-              />
-              <span className="font-medium">Inscripciones con varias cuotas</span>
-            </label>
-            {/* El pipeline avisa en `notificacion` cuando dejó una cuota corta por menos
-                del umbral y por eso NO aplicó solo el pago siguiente. Es trabajo del día:
-                nadie las encuentra buscando por documento, porque quien revisa no sabe
-                que existen. Va aparte del desplegable de estado a propósito — esas 3
-                opciones parten la cartera sin solapes. */}
-            <label className="flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={pagoSinAplicar}
-                onChange={(e) => { setPagoSinAplicar(e.target.checked); setPage(1); }}
-                className="rounded border-gray-300 text-brand-600 focus:ring-brand-500/50"
-              />
-              <span className="font-medium">Con pago sin aplicar</span>
-            </label>
-            {(search || estado !== "todas" || vencFrom || vencTo || pagoParcial || medioPago || payFrom || payTo || cruceFrom || cruceTo || conNotificacion || multiCuota || pagoSinAplicar || diferencia || wompiTipo) && (
-              <button
-                onClick={() => { setSearch(""); setEstado("todas"); setVencFrom(""); setVencTo(""); setPagoParcial(false); setMedioPago(""); setPayFrom(""); setPayTo(""); setCruceFrom(""); setCruceTo(""); setConNotificacion(false); setMultiCuota(false); setPagoSinAplicar(false); setDiferencia(""); setWompiTipo(""); setPage(1); }}
-                className="text-red-500 hover:text-red-700 text-xs underline"
-              >
-                Limpiar filtros
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="px-1 flex items-center justify-between gap-3">
-          <span className="text-sm text-gray-500">
-            {loading
-              ? "Cargando..."
-              : diferencia && renglones !== null
-                // Con el filtro puesto se pagina por CUOTA, no por renglón: una cuota
-                // arrastra sus líneas derivadas, así que los dos números no coinciden.
-                ? `${total.toLocaleString("es-CO")} cuotas (${renglones.toLocaleString("es-CO")} renglones)`
-                : `${total.toLocaleString("es-CO")} registros encontrados`}
-          </span>
-
-          <div ref={dropdownRef} className="relative">
-            <button
-              onClick={() => setDropdownOpen((o) => !o)}
-              disabled={loading || total === 0}
-              className="flex items-center gap-1.5 bg-brand-600 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-brand-700 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-            >
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-              </svg>
-              Descargar
-              <svg className={`w-3 h-3 ml-0.5 transition-transform duration-200 ease-(--ease-spring) ${dropdownOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-              </svg>
-            </button>
-            {dropdownOpen && (
-              <div className="animate-pop-in origin-top-right absolute right-0 mt-1.5 w-44 bg-white border border-black/[0.06] rounded-xl shadow-[0_8px_24px_-8px_rgba(0,0,0,0.2)] z-50 overflow-hidden py-1">
-                <button
-                  onClick={downloadExcel}
-                  className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-                >
-                  Descargar Excel
+            <div className="hacc">
+              <BuscarArchivosButton onDone={async () => { await fetchData(page); return fetchStagingStatus(); }} />
+              <div className="dlw" ref={dropdownRef}>
+                <button className={`btn2 ${dl.abierto ? "activo" : ""}`} type="button" onClick={() => dl.alternar()} aria-expanded={dl.abierto} disabled={loading || total === 0}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 4v12m0 0 4-4m-4 4-4-4" /><path d="M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" /></svg>
+                  Descargar
+                  <svg className={`flecha ${dl.abierto && !dl.cierra ? "gira" : ""}`} width="14" height="14" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="m6 9 6 6 6-6" /></svg>
                 </button>
-                <button
-                  onClick={downloadCSV}
-                  className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-                >
-                  Descargar CSV
-                </button>
+                {dl.abierto && (
+                  <div className={`dlmenu ${dl.cierra ? "cierra" : ""}`}>
+                    <button type="button" className="dlop" onClick={() => { dl.cerrar(); downloadExcel(); }}>Excel (.xlsx)</button>
+                    <button type="button" className="dlop" onClick={() => { dl.cerrar(); downloadCSV(); }}>CSV</button>
+                  </div>
+                )}
               </div>
-            )}
+              <button className="btn2" type="button" onClick={() => setAgregarOpen(true)}>
+                <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 5v14M5 12h14" /></svg>
+                Agregar cuota
+              </button>
+              <button className="btnP" type="button" disabled={cerrandoDia}
+                onClick={() => { setCerrarDiaOpen(true); setCerrarDiaMessage(""); setCerrarDiaError(null); }}
+                title={`Pasa el valor identificado a Pago en las cuotas cruzadas ${cierreDiaLabel} que coinciden con los filtros`}>
+                {cerrandoDia ? "Cerrando…" : `Cerrar Cartera · ${cierreDiaLabel}`}
+              </button>
+            </div>
           </div>
-        </div>
 
-        {fetchError && (
-          <div className="text-sm text-red-600 bg-red-50 border border-red-200/80 rounded-xl px-3.5 py-2">
-            {fetchError}
-          </div>
-        )}
+          {cerrarDiaError ? (
+            <AvisoError aviso={cerrarDiaError} onCerrar={() => setCerrarDiaError(null)} className="" />
+          ) : cerrarDiaMessage ? (
+            <p className="msg" role="status">{CHECK}{cerrarDiaMessage}</p>
+          ) : null}
+          {agregarMessage && <p className="msg" role="status">{CHECK}{agregarMessage}</p>}
 
-        <div className={`${PANEL} animate-fade-in [animation-delay:100ms] overflow-hidden`}>
-          <div ref={tableContainerRef} className="overflow-auto max-h-[65vh]">
-            <table className="w-full text-sm border-collapse">
-              <thead className="sticky top-0 z-10">
-                <tr className="bg-gray-50 text-gray-500 text-left border-b border-black/[0.06]">
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Llave</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Sistema Financiero</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Inscrip.</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Cliente</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Moneda</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Vencimiento</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Valor Cuota</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Pago</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Valor a Cobrar</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Programa</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Pago</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Medio de Pago</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Valor Pago</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 1</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 2</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Correo Electrónico</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Notificación</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Diferencia</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Documento</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Estado</th>
-                  <th className="px-4 py-3 font-medium whitespace-nowrap">Acciones</th>
-                </tr>
-              </thead>
-              <tbody key={page} className="divide-y divide-gray-100 animate-fade-in">
-                {loading && data.length === 0 ? (
-                  Array.from({ length: 8 }).map((_, i) => (
-                    <tr key={i}>
-                      {Array.from({ length: 21 }).map((_, j) => (
-                        <td key={j} className="px-4 py-3">
-                          <div className="h-3 bg-gray-200 rounded animate-pulse" style={{ width: `${60 + (i * j * 7) % 40}%` }} />
-                        </td>
+          {stagingCount > 0 && (
+            <div className="staging">
+              <svg width="22" height="22" viewBox="0 0 24 24" strokeWidth={1.9} {...SVG}><path d="M12 9v4M12 17h.01" /><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" /></svg>
+              <div className="st">
+                <b>Hay una cartera nueva esperando: {stagingCount.toLocaleString("es-CO")} cuotas</b>
+                <span>Al cargarla, la cartera de hoy se archiva y no se puede deshacer desde aquí. Revísala antes de confirmar.</span>
+                {activarMessage && <span>{activarMessage}</span>}
+                <AvisoError aviso={activarError} onCerrar={() => setActivarError(null)} />
+              </div>
+              <button className="btn2" type="button" onClick={handleActivarCartera} disabled={activando}>
+                {activando ? "Cargando…" : "Cargar Cartera"}
+              </button>
+            </div>
+          )}
+
+          <div className="cuerpoC">
+            <nav className="bandeja" aria-label="Cuotas por estado">
+              <span className="fl">Por estado</span>
+              {BANDEJAS.map((b) => (
+                <button key={b.k} type="button" className={`bj ${bandejaActual === b.k ? "on" : ""} ${b.k === "cerrada" ? "sep" : ""}`} onClick={() => irBandeja(b)} aria-current={bandejaActual === b.k ? "true" : undefined}>
+                  <i className={`pt ${b.punto}`} /><span>{b.nombre}</span>
+                  {bandejaActual === b.k && !loading && <span className="n">{total.toLocaleString("es-CO")}</span>}
+                </button>
+              ))}
+            </nav>
+
+            <div className="zona">
+              <div className="barra">
+                <label className="buscar">
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                  <span className="sr">Buscar</span>
+                  <input type="search" placeholder="Documento, cliente, INCP o VAL" value={search} onChange={(e) => setSearch(e.target.value)} />
+                </label>
+                <button className={`btn2 ${activos.length || panel.abierto ? "activo" : ""}`} type="button" onClick={() => panel.alternar()} aria-expanded={panel.abierto}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M4 6h16M7 12h10M10 18h4" /></svg>
+                  Filtros
+                  {activos.length > 0 && <span className="cuenta">{activos.length}</span>}
+                </button>
+                <div className="diaSeg">
+                  <span className="fl">Día del cruce</span>
+                  <div className="seg" role="group" aria-label="Día del cruce">
+                    {([["", "Todos", "", ""], ["hoy", "Hoy", hoy, hoy], ["ayer", "Ayer", ayer, ayer]] as [string, string, string, string][]).map(([k, n, de, a]) => (
+                      <button key={n} type="button" className={diaSel === k ? "on" : ""} onClick={() => { setCruceFrom(de); setCruceTo(a); setPage(1); }}>{n}</button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {panel.abierto && (
+                <div className={`fpanel ${panel.cierra ? "cierra" : ""}`}>
+                  <div className="fg">
+                    <span className="fl">Medio de pago</span>
+                    <div className="chipsF">
+                      <button type="button" className={`chip ${!medioPago ? "on" : ""}`} onClick={() => { setMedioPago(""); setWompiTipo(""); setPage(1); }}>Todos</button>
+                      {medios.map((m) => (
+                        <button key={m.value} type="button" className={`chip ${medioPago === m.value ? "on" : ""}`}
+                          onClick={() => { setMedioPago(m.value); if (m.value !== "WOMPI%") setWompiTipo(""); setPage(1); }}>{m.label}</button>
                       ))}
-                    </tr>
-                  ))
-                ) : data.length === 0 ? (
-                  <tr>
-                    <td colSpan={21} className="text-center py-12 text-gray-400">No hay registros</td>
-                  </tr>
-                ) : (
-                  data.map((row) => {
+                    </div>
+                  </div>
+                  <div className="fg">
+                    <span className="fl">WOMPI</span>
+                    <div className="chipsF">
+                      {([["", "Todos"], ["automatico", "Automáticos"], ["manual", "Manuales"]] as [string, string][]).map(([v, n]) => (
+                        <button key={n} type="button" className={`chip ${wompiTipo === v ? "on" : ""}`} disabled={medioPago !== "WOMPI%"}
+                          title={medioPago !== "WOMPI%" ? "Elige WOMPI como medio de pago" : undefined}
+                          onClick={() => { setWompiTipo(v); setPage(1); }}>{n}</button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="fg">
+                    <span className="fl">Fecha de vencimiento</span>
+                    <div className="rango">
+                      <label>Desde <input type="date" value={vencFrom} onChange={(e) => { setVencFrom(e.target.value); setPage(1); }} /></label>
+                      <label>hasta <input type="date" value={vencTo} onChange={(e) => { setVencTo(e.target.value); setPage(1); }} /></label>
+                    </div>
+                  </div>
+                  <div className="fg">
+                    <span className="fl">Fecha de pago</span>
+                    <div className="rango">
+                      <label>Desde <input type="date" value={payFrom} onChange={(e) => { setPayFrom(e.target.value); setPage(1); }} /></label>
+                      <label>hasta <input type="date" value={payTo} onChange={(e) => { setPayTo(e.target.value); setPage(1); }} /></label>
+                    </div>
+                  </div>
+                  <div className="fg">
+                    <span className="fl">Día del cruce (rango)</span>
+                    <div className="rango">
+                      <label>Desde <input type="date" value={cruceFrom} onChange={(e) => { setCruceFrom(e.target.value); setPage(1); }} /></label>
+                      <label>hasta <input type="date" value={cruceTo} onChange={(e) => { setCruceTo(e.target.value); setPage(1); }} /></label>
+                    </div>
+                  </div>
+                  <div className="fg ancho">
+                    <span className="fl">Mostrar solo</span>
+                    <div className="chipsF">
+                      {SENALES.map((c) => (
+                        <button key={c.nombre} type="button" className={`chipT ${c.on ? "on" : ""}`} onClick={c.cambiar} aria-pressed={c.on}>{c.nombre}</button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="fpie">
+                    {activos.length > 0 && <button className="limpiar" type="button" onClick={limpiar}>Limpiar filtros</button>}
+                    <button className="btnP" type="button" onClick={() => panel.alternar()}>Ver {total.toLocaleString("es-CO")} cuotas</button>
+                  </div>
+                </div>
+              )}
+              {!panel.abierto && activos.length > 0 && (
+                <div className="activos">
+                  {activos.map((a) => (
+                    <button key={a.txt} type="button" className="act" onClick={a.quitar} aria-label={`Quitar ${a.txt}`}>{a.txt}{EQUIS}</button>
+                  ))}
+                  <button className="limpiar" type="button" onClick={limpiar}>Limpiar filtros</button>
+                </div>
+              )}
+
+              {nEnEspera > 0 && (
+                <div className="esperaB" role="status">
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+                  <span>{nEnEspera === 1 ? "1 corrección en espera" : `${nEnEspera} correcciones en espera`}: se guardan solas, juntas, cuando termine el recálculo.</span>
+                  <button className="lnk" type="button" onClick={() => setEnEspera({})}>Descartar</button>
+                </div>
+              )}
+              {fetchError && <AvisoError aviso={avisoUsuario(fetchError)} onCerrar={() => setFetchError("")} className="" />}
+
+              <div className="tabla" ref={tableContainerRef}>
+                <div className="tc th">
+                  <span>Llave</span><span>Sistema Financiero</span><span>Inscrip.</span><span>Cliente</span><span>Moneda</span><span>Fecha Vencimiento</span><span className="r">Valor Cuota</span><span className="r">Pago</span><span className="r">Valor a Cobrar</span><span>Programa</span><span>Fecha Pago</span><span>Medio de Pago</span><span className="r">Valor Pago</span><span>Código Trans. 1</span><span>Código Trans. 2</span><span>Correo Electrónico</span><span>Notificación</span><span className="r">Diferencia</span><span>Documento</span><span>Estado</span><span className="acc">Acciones</span>
+                </div>
+                <div className="cuerpo" key={page} ref={cuerpoRef}>
+                  <div className="mk" ref={marcaRef} aria-hidden="true" />
+                  {loading && data.length === 0 && Array.from({ length: 8 }).map((_, i) => (
+                    <div key={i} className="tc cargando">{Array.from({ length: 20 }).map((_, j) => <span key={j} />)}<span className="acc" /></div>
+                  ))}
+                  {data.map((row) => {
                     const d = derivarFila(row);
                     const { parcial, saldoFavor, cerrada, yaCobrada, tieneSaldo, grupo } = d;
                     const saving = rowSaving === row.llave;
                     const cuotaValue = cuotaEdits[row.llave] ?? formatMonto(row.valor_cuota);
                     const cuotaChanged = cuotaValue.trim() !== "" && parseMonto(cuotaValue) !== row.valor_cuota && !Number.isNaN(parseMonto(cuotaValue));
-                    // <input type="date"> entrega YYYY-MM-DD, el mismo formato que
-                    // guarda la columna `date` — no pasar por Date(), que interpreta
-                    // ese string en UTC y en Colombia devuelve el día anterior.
+                    // <input type="date"> entrega YYYY-MM-DD, el mismo formato de la
+                    // columna `date`: no pasar por Date() (UTC → día anterior en Colombia).
                     const vencValue   = vencEdits[row.llave] ?? row.fecha_vencimiento ?? "";
                     const vencChanged = vencValue.trim() !== "" && vencValue !== row.fecha_vencimiento;
-                    // Abono del Excel, editable. `pago` es text y puede traer centavos
-                    // ("485086.5"): se muestra redondeado a pesos como el resto de la
-                    // vista, y la comparación "cambió / no cambió" va contra ese mismo
-                    // entero — si no, toda cuota con decimales saldría con el ✓ puesto
-                    // de entrada. Vaciar la casilla borra la corrección
-                    // (pago_manual = null), y por eso cuenta como cambio solo si la
-                    // fila hoy trae abono.
+                    // `pago` es text y puede traer centavos: la comparación va contra el
+                    // entero redondeado (Invariantes 2.8). Vaciar la casilla borra la
+                    // corrección, y cuenta como cambio solo si la fila hoy trae abono.
                     const pagoActual  = Math.round(numPago(row.pago));
                     const pagoGuardado = row.pago != null && row.pago.trim() !== "";
                     const pagoValue   = pagoEdits[row.llave] ?? (pagoGuardado ? formatMonto(pagoActual) : "");
                     const pagoNum     = parseMonto(pagoValue);
-                    const pagoChanged = pagoValue.trim() === ""
-                      ? pagoGuardado
-                      : Number.isFinite(pagoNum) && pagoNum !== pagoActual;
+                    const pagoChanged = pagoValue.trim() === "" ? pagoGuardado : Number.isFinite(pagoNum) && pagoNum !== pagoActual;
                     const abierta = cajonLlave === row.llave;
+                    const celdas: { tipo: "venc" | "cuota" | "pago"; nombre: string; valor: string; cambio: boolean; texto: string; alin: string; set: (v: string) => void; blur?: (v: string) => void; titulo?: string }[] = [
+                      { tipo: "venc", nombre: "fecha de vencimiento", valor: vencValue, cambio: vencChanged, texto: fmt(row.fecha_vencimiento), alin: "",
+                        set: (v) => setVencEdits((p) => ({ ...p, [row.llave]: v })) },
+                      { tipo: "cuota", nombre: "valor de cuota", valor: cuotaValue, cambio: cuotaChanged, texto: fmtMonto(row.valor_cuota), alin: "r",
+                        set: (v) => setCuotaEdits((p) => ({ ...p, [row.llave]: v })), blur: (v) => setCuotaEdits((p) => ({ ...p, [row.llave]: formatMonto(v) })) },
+                      { tipo: "pago", nombre: "abono del Excel", valor: pagoValue, cambio: pagoChanged, texto: pagoGuardado ? fmtMonto(pagoActual) : "—", alin: "r",
+                        set: (v) => setPagoEdits((p) => ({ ...p, [row.llave]: v })), blur: (v) => setPagoEdits((p) => ({ ...p, [row.llave]: formatMonto(v) })),
+                        titulo: "Abono que trae el Excel de cartera. 0 = ese abono no existe; vacío borra la corrección." },
+                    ];
                     return (
-                    <Fragment key={row.id}>
-                    <tr className={`hover:bg-gray-50/70 transition-colors duration-100 align-top ${rowTint(row)}`}>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.llave)}</td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.sistema_financiero)}</td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">
-                        {fmt(row.inscrip)}
-                        {(row.cuotas_inscripcion ?? 1) > 1 && (
-                          <span className="ml-1.5 text-[11px] text-gray-500">{row.cuotas_inscripcion} cuotas</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.cliente)}</td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.moneda)}</td>
-                      <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="date"
-                            value={vencValue}
-                            onChange={(e) => setVencEdits((prev) => ({ ...prev, [row.llave]: e.target.value }))}
-                            disabled={saving}
-                            className="w-36 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                          />
-                          {vencChanged && (
-                            <button
-                              onClick={() => handleSaveFechaVencimiento(row)}
-                              disabled={saving}
-                              title="Guardar corrección de fecha de vencimiento"
-                              className="text-xs px-1.5 py-1 rounded-lg bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                            >
-                              ✓
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            value={cuotaValue}
-                            onChange={(e) => setCuotaEdits((prev) => ({ ...prev, [row.llave]: e.target.value }))}
-                            onBlur={(e) => setCuotaEdits((prev) => ({ ...prev, [row.llave]: formatMonto(e.target.value) }))}
-                            disabled={saving}
-                            className="w-24 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                          />
-                          {cuotaChanged && (
-                            <button
-                              onClick={() => handleSaveValorCuota(row)}
-                              disabled={saving}
-                              title="Guardar corrección de valor de cuota"
-                              className="text-xs px-1.5 py-1 rounded-lg bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                            >
-                              ✓
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            value={pagoValue}
-                            title="Abono que trae el Excel de cartera. 0 = ese abono no existe; vacío borra la corrección."
-                            onChange={(e) => setPagoEdits((prev) => ({ ...prev, [row.llave]: e.target.value }))}
-                            onBlur={(e) => setPagoEdits((prev) => ({ ...prev, [row.llave]: formatMonto(e.target.value) }))}
-                            disabled={saving}
-                            className="w-24 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                          />
-                          {pagoChanged && (
-                            <button
-                              onClick={() => handleSavePago(row, pagoValue)}
-                              disabled={saving}
-                              title="Guardar corrección del abono"
-                              className="text-xs px-1.5 py-1 rounded-lg bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-                            >
-                              ✓
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.valor_a_cobrar)}</td>
-                      <td className="px-4 py-2.5 text-gray-700">{fmt(row.programa)}</td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.fecha_pago)}</td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.medio_pago)}</td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.valor_pago)}</td>
-                      <td className="px-4 py-2.5 text-gray-700">{fmt(row.codigo_transaccion_1)}</td>
-                      <td className="px-4 py-2.5 text-gray-700">{fmt(row.codigo_transaccion_2)}</td>
-                      <td className="px-4 py-2.5 text-xs">
-                        <span className="text-gray-500">{fmt(row.correo_elec)}</span>
-                      </td>
-                      <td className="px-4 py-2.5 text-xs whitespace-nowrap">{notificacionBadge(row)}</td>
-                      <td className={`px-4 py-2.5 text-gray-700 whitespace-nowrap ${parcial ? "bg-orange-50/60" : saldoFavor ? "bg-teal-50/60" : ""}`}>
-                        <div className="flex items-center gap-1">
-                          {parcial && <span title="Pago parcial: queda saldo pendiente" className="text-orange-600 text-xs">⚠️</span>}
-                          {saldoFavor && <span title="Saldo a favor: pagó de más" className="text-teal-600 text-xs">✓</span>}
-                          <span>{fmtMonto(row.diferencia)}</span>
-                        </div>
-                      </td>
-                      <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.cruce_access)}</td>
-                      <td className="px-4 py-2.5">{paymentBadge(row)}</td>
-                      <td className="px-4 py-2.5">
-                        <div className="flex flex-col gap-1 min-w-[150px]">
-                          {/* Un botón, y siempre: abre el cajón lateral con la ficha de
-                              la cuota y todo lo que se le puede hacer. Antes esto era un
-                              menú desplegable que abría cinco formularios en una fila
-                              expandida debajo — y esa fila se dibujaba pegada al borde
-                              IZQUIERDO de la tabla mientras el botón vive en la última
-                              columna, o sea a miles de píxeles de donde estaba mirando
-                              quien lo apretó.
-                              🔴 Va habilitado aunque la cuota no ofrezca ninguna acción:
-                              el cajón también sirve para LEERLA. Son 21 columnas, y la
-                              ficha es la única forma de ver una cuota entera sin
-                              desplazar la tabla de lado a lado. */}
-                          <button
-                            onClick={() => abrirCajon(row)}
-                            className={`w-full text-xs px-2 py-1 rounded-lg border active:scale-95 transition-all duration-200 ease-(--ease-spring) flex items-center justify-between gap-1 ${
-                              abierta
-                                ? "border-brand-600 bg-brand-50 text-brand-700"
-                                : "border-gray-300 text-gray-700 hover:bg-gray-100"
-                            }`}
-                          >
-                            <span>{abierta ? "Abierta" : "Abrir"}</span>
-                            <span className="text-[10px] text-gray-400">{abierta ? "✕" : "›"}</span>
-                          </button>
-                          {/* Las SEÑALES se quedan acá, no se van al cajón (§6.2): son lo
-                              que le dice al área que en esta fila hay trabajo, y detrás
-                              de un clic nadie las ve pasando la tabla. */}
-                          {cerrada && (
-                            <span className="text-[11px] text-gray-400 whitespace-nowrap">Cuota cerrada</span>
-                          )}
-                          {yaCobrada && (
-                            <span
-                              title="El Sistema Financiero ya la registra cobrada (Pago = Valor pagado) — no hay nada que cerrar"
-                              className="text-[11px] text-gray-400 whitespace-nowrap"
-                            >
-                              Ya cobrada
+                      <div key={row.id} className={`tc fila ${abierta ? "abierta" : ""}`} data-llave={row.llave}>
+                        <span>
+                          <span className="mono fuerte">{fmt(row.llave)}</span>
+                          {row.llave?.includes(" (") && <span className="tag-t" title="Refleja lo que le falta a su cuota original">Línea de deuda</span>}
+                          {ultimaCuotaLlaves.has(row.llave) && <span className="ult-t">Última cuota</span>}
+                        </span>
+                        <span className="mono">{fmt(row.sistema_financiero)}</span>
+                        <span className="num">
+                          {fmt(row.inscrip)}
+                          {(row.cuotas_inscripcion ?? 1) > 1 && <span className="ult-t">{row.cuotas_inscripcion} cuotas</span>}
+                        </span>
+                        <span className="fuerte trunc" title={row.cliente ?? ""}>{fmt(row.cliente)}</span>
+                        <span>{fmt(row.moneda)}</span>
+                        {celdas.map((c) => {
+                          const clave = `${c.tipo}:${row.llave}`;
+                          const espera = enEspera[clave];
+                          return (
+                            <span key={c.tipo} className={c.alin}>
+                              {espera ? (
+                                <span className="espC" title="Se guarda sola cuando termine el recálculo">En espera</span>
+                              ) : editando === clave ? (
+                                <span className="enedicion">
+                                  <input aria-label={c.nombre} type={c.tipo === "venc" ? "date" : "text"} inputMode={c.tipo === "venc" ? undefined : "numeric"} autoFocus
+                                    value={c.valor} disabled={saving} title={c.titulo}
+                                    onChange={(e) => c.set(e.target.value)}
+                                    onBlur={c.blur ? (e) => c.blur!(e.target.value) : undefined}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Escape") soltarEdicion(c.tipo, row.llave);
+                                      if (e.key === "Enter" && c.cambio) { guardarOEsperar({ tipo: c.tipo, llave: row.llave, valor: c.tipo === "pago" ? pagoValue : undefined }, row); setEditando(null); }
+                                    }} />
+                                  {c.cambio && (
+                                    <button className={`ok ${ocupado ? "esperar" : ""}`} type="button" disabled={saving}
+                                      aria-label={ocupado ? "Dejar en espera" : `Guardar ${c.nombre}`}
+                                      title={ocupado ? "Dejar en espera: se guarda sola cuando termine el recálculo" : `Guardar corrección de ${c.nombre}`}
+                                      onMouseDown={(e) => e.preventDefault()}
+                                      onClick={() => { guardarOEsperar({ tipo: c.tipo, llave: row.llave, valor: c.tipo === "pago" ? pagoValue : undefined }, row); setEditando(null); }}>{CHECK}</button>
+                                  )}
+                                </span>
+                              ) : (
+                                <button className="edit num" type="button" onClick={() => setEditando(clave)} title={c.titulo ?? `Corregir ${c.nombre}`}>
+                                  <span className="trunc">{c.cambio ? (c.tipo === "venc" ? c.valor : c.valor || "—") : c.texto}</span>{LAPIZ}
+                                </button>
+                              )}
                             </span>
-                          )}
-                          {tieneSaldo && (
-                            <span className="text-[11px] text-teal-800">
-                              Saldo a favor de {fmtMonto(grupo!.total)}
-                            </span>
-                          )}
+                          );
+                        })}
+                        <span className="r num fuerte">{fmtMonto(row.valor_a_cobrar)}</span>
+                        <span className="mono trunc" title={row.programa ?? ""}>{fmt(row.programa)}</span>
+                        <span className="num">{fmt(row.fecha_pago)}</span>
+                        <span className="trunc" title={row.medio_pago ?? ""}>{fmt(row.medio_pago)}</span>
+                        <span className="r num">{fmtMonto(row.valor_pago)}</span>
+                        <span className="mono trunc" title={row.codigo_transaccion_1 ?? ""}>{fmt(row.codigo_transaccion_1)}</span>
+                        <span className="mono trunc" title={row.codigo_transaccion_2 ?? ""}>{fmt(row.codigo_transaccion_2)}</span>
+                        <span className="trunc" title={row.correo_elec ?? ""}>{fmt(row.correo_elec)}</span>
+                        <span>{notificacionBadge(row)}</span>
+                        <span className={`r num ${parcial ? "difn" : saldoFavor ? "difp" : ""}`} title={parcial ? "Pago parcial: queda saldo pendiente" : saldoFavor ? "Saldo a favor: pagó de más" : undefined}>{fmtMonto(row.diferencia)}</span>
+                        <span className="mono fuerte">{fmt(row.cruce_access)}</span>
+                        <span>
+                          {paymentBadge(row)}
+                          {/* Las SEÑALES se quedan en la fila, no se van al cajón (6.2). */}
+                          {cerrada && <span className="ult-t">Cuota cerrada</span>}
+                          {yaCobrada && <span className="ult-t" title="El Sistema Financiero ya la registra cobrada (Pago = Valor pagado) — no hay nada que cerrar">Ya cobrada</span>}
+                          {tieneSaldo && <span className="ult-t">Saldo a favor de {fmtMonto(grupo!.total)}</span>}
                           {marcaFila(row.llave)}
-                          {rowMessage[row.llave] && <span className="text-[11px] text-green-700">{rowMessage[row.llave]}</span>}
-                          {rowError[row.llave] && <span className="text-[11px] text-red-600">{rowError[row.llave]}</span>}
-                        </div>
-                      </td>
-                    </tr>
-                    </Fragment>
+                          {rowMessage[row.llave] && <span className="ult-t">{rowMessage[row.llave]}</span>}
+                          <AvisoError compacto aviso={rowError[row.llave]} />
+                        </span>
+                        <span className="acc">
+                          {/* Un botón, y siempre: el cajón también sirve para LEER la cuota (6.11). */}
+                          <button className="abrir" type="button" onClick={() => abrirCajon(row)} aria-expanded={abierta}>
+                            {abierta ? "Abierta" : "Abrir"}
+                            <svg width="12" height="12" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}>{abierta ? <path d="M6 6l12 12M18 6 6 18" /> : <path d="m9 6 6 6-6 6" />}</svg>
+                          </button>
+                        </span>
+                      </div>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                  })}
+                  {!loading && data.length === 0 && <p className="vacio">Ninguna cuota coincide con lo que buscas.</p>}
+                </div>
+              </div>
 
-          {totalPages > 1 && (
-            <div className="flex items-center justify-between px-6 py-3 border-t border-black/[0.06] text-sm text-gray-600">
-              <span>Página {page} de {totalPages}</span>
-              <div className="flex gap-1">
-                <button onClick={() => handlePage(1)} disabled={page === 1}
-                  className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">«</button>
-                <button onClick={() => handlePage(page - 1)} disabled={page === 1}
-                  className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">‹</button>
-                {[...Array(Math.min(5, totalPages))].map((_, i) => {
-                  const p = Math.max(1, Math.min(page - 2, totalPages - 4)) + i;
-                  return (
-                    <button key={p} onClick={() => handlePage(p)}
-                      className={`min-w-7 h-7 px-2 rounded-full hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) ${p === page ? "bg-brand-600 text-white shadow-sm hover:bg-brand-600" : ""}`}>
-                      {p}
-                    </button>
-                  );
-                })}
-                <button onClick={() => handlePage(page + 1)} disabled={page === totalPages}
-                  className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">›</button>
-                <button onClick={() => handlePage(totalPages)} disabled={page === totalPages}
-                  className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">»</button>
+              <div className="pie2">
+                <span className="num">
+                  <b>{total.toLocaleString("es-CO")}</b> cuotas
+                  {/* Con el filtro Diferencia se pagina por CUOTA: una cuota arrastra sus líneas derivadas. */}
+                  {diferencia && renglones !== null && ` (${renglones.toLocaleString("es-CO")} renglones)`}
+                  {" "}· página {page} de {Math.max(totalPages, 1)}
+                </span>
+                <div className="pager" role="group" aria-label="Páginas">
+                  <button type="button" onClick={() => handlePage(1)} disabled={page === 1} aria-label="Primera página">«</button>
+                  <button type="button" onClick={() => handlePage(page - 1)} disabled={page === 1} aria-label="Página anterior">‹</button>
+                  {paginas.map((n) => <button key={n} type="button" className={n === page ? "on" : ""} onClick={() => handlePage(n)}>{n}</button>)}
+                  <button type="button" onClick={() => handlePage(page + 1)} disabled={page >= totalPages} aria-label="Página siguiente">›</button>
+                  <button type="button" onClick={() => handlePage(totalPages)} disabled={page >= totalPages} aria-label="Última página">»</button>
+                </div>
               </div>
             </div>
-          )}
+          </div>
         </div>
       </div>
-
+      {/* §2.2: confirmación obligatoria, sin deshacer. */}
+      {cerrarDiaOpen && (
+        <div className="ov" onClick={() => !cerrandoDia && setCerrarDiaOpen(false)}>
+          <div className="dlg" role="dialog" aria-label="Cerrar Cartera" onClick={(e) => e.stopPropagation()}>
+            <h2>Cerrar la cartera cruzada {cierreDiaLabel}</h2>
+            <p>
+              Se marcarán como cobradas las cuotas cruzadas <b>{cierreDiaLabel}</b> que coincidan con los filtros de la
+              pantalla (<b>{total.toLocaleString("es-CO")}</b> en pantalla): el valor identificado pasa a la columna <b>Pago</b> y
+              lo que falte queda a la vista en <b>Valor a Cobrar</b>.
+            </p>
+            <p className="nota2">
+              No se puede deshacer desde esta pantalla. Las cuotas ya cerradas y las que no tienen pago identificado se
+              saltan solas —así que el número final puede ser menor, y darle dos veces no hace daño.
+            </p>
+            <div className="dpie">
+              <button className="btn2" type="button" onClick={() => setCerrarDiaOpen(false)} disabled={cerrandoDia}>Cancelar</button>
+              <button className="btnP" type="button" onClick={handleCerrarDia} disabled={cerrandoDia}>{cerrandoDia ? "Cerrando…" : "Confirmar"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* §1: crear a mano una cuota que no vino en el Excel. */}
+      {agregarOpen && (
+        <div className="ov" onClick={() => !agregarGuardando && setAgregarOpen(false)}>
+          <div className="dlg ancho" role="dialog" aria-label="Agregar cuota" onClick={(e) => e.stopPropagation()}>
+            <h2>Agregar cuota</h2>
+            <p>Para cuotas que deberían estar en la cartera y no vinieron en el Excel. El pago de esa persona no se pierde: en cuanto exista la cuota, el reproceso lo aplica.</p>
+            <div className="fgrid">
+              <label className="campo ancho">Documento *
+                <span className="conb">
+                  <input value={agregarForm.cruce_access} placeholder="Documento del deudor"
+                    onChange={(e) => setAgregarForm((p) => ({ ...p, cruce_access: e.target.value }))}
+                    onBlur={(e) => buscarInscripciones(e.target.value)} />
+                  <button className="chip" type="button" onClick={() => buscarInscripciones(agregarForm.cruce_access)} disabled={agregarBuscando || !agregarForm.cruce_access.trim()}>
+                    {agregarBuscando ? "Buscando…" : "Buscar"}
+                  </button>
+                </span>
+              </label>
+              <div className="campo">
+                <span>Inscripción (INCP) *</span>
+                {agregarInscripciones.length > 0 ? (
+                  <Desplegable cuadrado etiqueta="Elige una inscripción…" valor={agregarForm.inscrip}
+                    onCambio={(v) => setAgregarForm((p) => ({ ...p, inscrip: v }))}
+                    opciones={agregarInscripciones.map((i) => ({ valor: i, nombre: `${i}${agregarEnCartera.includes(i) ? " — ya está en cartera" : " — solo en el Excel de inscripciones"}` }))} />
+                ) : (
+                  <input value={agregarForm.inscrip} placeholder="Busca el documento, o escríbela"
+                    onChange={(e) => setAgregarForm((p) => ({ ...p, inscrip: e.target.value }))} />
+                )}
+              </div>
+              <label className="campo">Fecha de vencimiento *
+                <input type="date" value={agregarForm.fecha_vencimiento} onChange={(e) => setAgregarForm((p) => ({ ...p, fecha_vencimiento: e.target.value }))} />
+              </label>
+              <label className="campo">Valor de la cuota *
+                <input inputMode="numeric" placeholder="$0" value={agregarForm.valor_cuota}
+                  onChange={(e) => setAgregarForm((p) => ({ ...p, valor_cuota: e.target.value }))}
+                  onBlur={(e) => setAgregarForm((p) => ({ ...p, valor_cuota: formatMonto(e.target.value) }))} />
+              </label>
+              <label className="campo">Moneda
+                <input value={agregarForm.moneda} onChange={(e) => setAgregarForm((p) => ({ ...p, moneda: e.target.value }))} />
+              </label>
+              <label className="campo">Cliente
+                <input value={agregarForm.cliente} placeholder="Se llena al buscar" onChange={(e) => setAgregarForm((p) => ({ ...p, cliente: e.target.value }))} />
+              </label>
+              <label className="campo">Programa
+                <input value={agregarForm.programa} placeholder="Se llena al buscar" onChange={(e) => setAgregarForm((p) => ({ ...p, programa: e.target.value }))} />
+              </label>
+              <label className="campo">Correo
+                <input value={agregarForm.correo} placeholder="Se llena al buscar" onChange={(e) => setAgregarForm((p) => ({ ...p, correo: e.target.value }))} />
+              </label>
+              <label className="campo">Sist. Fin.
+                <input value={agregarForm.sistema_financiero} onChange={(e) => setAgregarForm((p) => ({ ...p, sistema_financiero: e.target.value }))} />
+              </label>
+            </div>
+            {agregarForm.fecha_vencimiento && (
+              <p className="nota2">La fecha de vencimiento define el orden de cobro: una fecha vieja hace que esta cuota se cobre <b>antes</b> que las que ya estaban pendientes.</p>
+            )}
+            {agregarInscripciones.length > 1 && (
+              <p className="nota2">Ojo: si esta persona queda con dos inscripciones debiendo, el sistema deja de aplicarle los pagos automáticamente y pasan a asociación manual. Es a propósito, para que la plata no caiga en la inscripción equivocada.</p>
+            )}
+            <p className="nota2">Al hacer «Cargar Cartera» esta cuota no se recrea: se archiva con la versión, como cualquier otra. Si sigue faltando, se vuelve a crear.</p>
+            <AvisoError aviso={agregarError} onCerrar={() => setAgregarError(null)} />
+            <div className="dpie">
+              <button className="btn2" type="button" onClick={() => setAgregarOpen(false)} disabled={agregarGuardando}>Cancelar</button>
+              <button className="btnP" type="button" onClick={handleAgregarCuota}
+                disabled={agregarGuardando || !agregarForm.cruce_access.trim() || !agregarForm.inscrip.trim() || !agregarForm.fecha_vencimiento || !(parseMonto(agregarForm.valor_cuota) > 0)}>
+                {agregarGuardando ? "Creando…" : "Crear cuota"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* ══════════════════════════════════════════════════════════════════════
           EL CAJÓN LATERAL (2026-10-02). Reemplaza al menú desplegable de la
           columna Acciones y a la fila expandida que se abría debajo.
@@ -2469,13 +2290,9 @@ export default function CarteraPreventivaView() {
         // pero recortado a 0 px: `inert` lo saca del tabulador y del lector de
         // pantalla, que si no llegarían a botones que nadie puede ver.
         inert={!filaCajon}
-        className={`shrink-0 sticky top-0 h-screen bg-white overflow-hidden transition-all duration-300 ease-in-out ${
-          filaCajon
-            ? "w-[26rem] border-l border-black/[0.08] shadow-[-18px_0_40px_-20px_rgba(16,24,40,0.45)]"
-            : "w-0 border-l-0"
-        }`}
+        className={`cajon ${filaCajon ? "on" : ""}`}
       >
-        <div className="w-[26rem] h-screen flex flex-col">
+        <div className="cajin">
         {filaPintada && (() => {
         const row = filaPintada;
         const d   = derivarFila(row);
@@ -2524,33 +2341,28 @@ export default function CarteraPreventivaView() {
                 detalle: cerradaPorCartera
                   ? "la cobró el proceso manual"
                   : `cerrada con el pago aplicado${row.fecha_cruce ? ` el ${row.fecha_cruce}` : ""}`,
-                tono: "text-gray-400", barra: "bg-gray-300", pct: null as number | null }
+                tono: "cerrada", barra: "", pct: null as number | null }
           : pendiente
             ? { estado: "Sin pago identificado", monto: fmtMonto(row.valor_a_cobrar),
                 detalle: `es lo que debe · vence ${fmt(row.fecha_vencimiento)}`,
-                tono: "text-gray-900", barra: "bg-gray-300", pct: 0 }
+                tono: "sinpago", barra: "", pct: 0 }
           : parcial
             ? { estado: "Le falta", monto: fmtMonto(difAbs),
                 detalle: `pagó ${fmtMonto(row.valor_pago)} de ${fmtMonto(row.valor_a_cobrar)}`,
-                tono: "text-orange-700", barra: "bg-orange-500", pct: pctCubierto }
+                tono: "falta", barra: "", pct: pctCubierto }
           : saldoFavor
             ? { estado: "Le sobra", monto: fmtMonto(difAbs),
                 detalle: `pagó ${fmtMonto(row.valor_pago)} de ${fmtMonto(row.valor_a_cobrar)}`,
-                tono: "text-teal-700", barra: "bg-teal-600", pct: pctCubierto }
+                tono: "sobra", barra: "", pct: pctCubierto }
             : { estado: "Pagada completa", monto: fmtMonto(row.valor_pago),
                 detalle: `cubre la cuota de ${fmtMonto(row.valor_a_cobrar)}`,
-                tono: "text-teal-700", barra: "bg-teal-600", pct: pctCubierto };
+                tono: "pagada", barra: "", pct: pctCubierto };
 
         // ── LA CRONOLOGÍA ────────────────────────────────────────────────────
         // Todo sale de la MISMA fila: no se consulta nada y no se deduce nada que
         // la fila no diga. Un hito sin su fecha no se inventa — simplemente no
         // entra (regla 5.1: sin dato, nada).
-        const PUNTO = {
-          gris:  "bg-white border-gray-300",
-          brand: "bg-brand-600 border-brand-600",
-          ok:    "bg-teal-600 border-teal-600",
-          alerta:"bg-orange-500 border-orange-500",
-        };
+        const PUNTO = { gris: "", brand: "ok", ok: "ok", alerta: "alerta" };
         const crono: { t1: string; t2: string; punto: string }[] = [
           { t1: "Vencía", t2: `${fmt(row.fecha_vencimiento)} · ${fmtMonto(row.valor_cuota)}`, punto: PUNTO.gris },
         ];
@@ -2586,128 +2398,79 @@ export default function CarteraPreventivaView() {
         }
         return (
           <>
-            <div className="px-4 py-3 border-b border-black/[0.06] flex items-start gap-2">
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-semibold text-gray-900 truncate">Cuota {fmt(row.llave)}</p>
-                <p className="text-[11px] text-gray-500 truncate">
-                  {fmt(row.cliente)} · doc {fmt(row.cruce_access)}
-                </p>
+            <div className="cjcab">
+              <div>
+                <p className="cjk">Cuota <span className="mono">{fmt(row.llave)}</span></p>
+                <p className="cjq">{fmt(row.cliente)} · <span className="mono">{fmt(row.cruce_access)}</span></p>
               </div>
-              <button
-                onClick={() => setCajonLlave(null)}
-                aria-label="Cerrar el cajón"
-                title="Cerrar (Esc)"
-                className="text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg w-6 h-6 flex items-center justify-center active:scale-95 transition-all duration-200 ease-(--ease-spring)"
-              >
-                ✕
+              <button className="x" type="button" onClick={() => setCajonLlave(null)} aria-label="Cerrar la cuota" title="Cerrar (Esc)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
               </button>
             </div>
 
-            {/* `key` por llave: al cambiar de cuota sin cerrar el cajón, el
-                contenido entra con la animación en vez de saltar de golpe — es lo
-                que hace notar que lo que se está mirando cambió. */}
-            <div key={row.llave} className="animate-fade-in flex-1 overflow-y-auto">
+            {/* `key` por llave: al cambiar de cuota sin cerrar el cajón, lo viejo se
+                va y lo nuevo entra desde la derecha (lienzo, Cartera). */}
+            <div key={row.llave} className="cambia">
 
-              {/* El aviso del pipeline (2026-08-21) como FRANJA, no como texto
-                  gris: es el único de la pantalla que pide una acción concreta
-                  —asociar esa plata a mano— y el monto viaja dentro del texto. */}
-              {avisoSinAplicar && (
-                <p className="px-4 py-2 text-[11px] bg-amber-50 text-amber-800 border-b border-amber-200/80">
-                  <span className="font-semibold">{row.notificacion}</span> — hay plata esperando que alguien la asocie.
-                </p>
+              {/* EL TITULAR: la DIFERENCIA, no el monto. 🔴 El color se usa una sola
+                  vez por cajón —acá— y de ahí sale el estado (6.11). */}
+              <p className={`tit ${titular.tono}`}><span>{titular.estado}</span><b className="num">{titular.monto}</b></p>
+              <p className="tsub num">{titular.detalle}</p>
+              {/* La barra no se pinta en una cuota cerrada ni sin contra qué medir. */}
+              {titular.pct != null && (
+                <div className="bar2" role="img" aria-label={`Cubierto ${Math.round(titular.pct)}%`}><i style={{ width: `${titular.pct}%` }} /></div>
               )}
-
-              {/* EL TITULAR. Lo que decide el trabajo es la DIFERENCIA, no el
-                  monto: es el número por el que se abre el cajón. El monto pagado
-                  baja a letra chica. 🔴 El color se usa una sola vez por cajón —
-                  acá— y de ahí sale el estado; repartirlo por toda la ficha es lo
-                  que hacía que no se leyera ninguno. */}
-              <div className="px-4 pt-3.5 pb-3 border-b border-black/[0.06]">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className={`text-[11.5px] font-semibold ${titular.tono}`}>{titular.estado}</p>
-                    <p className={`text-[27px] leading-tight font-semibold tabular-nums tracking-tight ${titular.tono}`}>
-                      {titular.monto}
-                    </p>
-                    <p className="text-[11px] text-gray-500 tabular-nums mt-0.5">{titular.detalle}</p>
-                  </div>
-                  {/* Los badges se dejan encoger (`min-w-0 max-w-[48%]`): hay
-                      notificaciones largas —"1 CUOTA + ABONO", "PAGA DOS CUOTAS"—
-                      y con `shrink-0` empujarían el titular fuera de la caja. */}
-                  <div className="flex flex-col items-end gap-1 min-w-0 max-w-[48%] text-right">
-                    {paymentBadge(row)}
-                    {!avisoSinAplicar && row.notificacion && notificacionBadge(row)}
-                  </div>
-                </div>
-                {/* La barra dice cuánto se cubrió sin leer un número. No se pinta
-                    en una cuota cerrada (no hay nada que decidir) ni cuando no hay
-                    contra qué medir. */}
-                {titular.pct != null && (
-                  <div className="mt-2.5 h-[5px] rounded-full bg-gray-200 overflow-hidden">
-                    <div className={`h-full ${titular.barra}`} style={{ width: `${titular.pct}%` }} />
-                  </div>
-                )}
-                {/* Las mismas señales de la celda, repetidas acá: con el cajón
-                    abierto la fila puede quedar fuera de la vista. */}
-                {rowMessage[row.llave] && <p className="mt-2 text-[11px] text-green-700">{rowMessage[row.llave]}</p>}
-                {rowError[row.llave] && <p className="mt-2 text-[11px] text-red-600">{rowError[row.llave]}</p>}
+              <div className="bdgs">
+                {paymentBadge(row)}
+                {!avisoSinAplicar && row.notificacion && notificacionBadge(row)}
               </div>
 
-              {/* La tira de los tres datos que se miran de reojo. */}
-              <div className="flex border-b border-black/[0.06]">
-                {([["Pagó", fmt(row.fecha_pago)], ["Medio", fmt(row.medio_pago)], ["Cruce", fmt(row.fecha_cruce)]] as const).map(([k, v], i) => (
-                  <div key={k} className={`flex-1 min-w-0 px-3 py-2 ${i < 2 ? "border-r border-black/[0.05]" : ""}`}>
-                    <p className="text-[9.5px] uppercase tracking-wider text-gray-400">{k}</p>
-                    <p className="text-[11.5px] text-gray-900 truncate mt-0.5">{v}</p>
-                  </div>
+              <div className="strip">
+                {([["Pagó", fmt(row.fecha_pago)], ["Medio", fmt(row.medio_pago)], ["Cruce", fmt(row.fecha_cruce)]] as const).map(([k, v]) => (
+                  <div key={k}><small>{k}</small><span className="num">{v}</span></div>
                 ))}
               </div>
 
-              {/* La ficha, en SOLO LECTURA — las tres casillas editables (vence,
-                  valor de cuota y abono) se quedan en su columna de la tabla, que
-                  es el único sitio que las escribe. */}
-              <div className="border-b border-black/[0.06]">
-                <div className="px-4 py-2 bg-gray-50 flex items-center justify-between gap-2">
-                  <p className="text-[10.5px] font-semibold uppercase tracking-wider text-gray-600">La cuota</p>
-                  <span className="text-[10.5px] text-gray-500 truncate">
-                    {fmt(row.inscrip)} · {fmt(row.programa)}
-                  </span>
-                </div>
-                <dl className="px-4 py-2.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11.5px]">
+              {/* El aviso del pipeline: el único que pide una acción concreta. */}
+              {avisoSinAplicar && (
+                <p className="aviso"><b>{row.notificacion}</b> — hay plata esperando que alguien la asocie a esta cuota.</p>
+              )}
+              {/* Las mismas señales de la celda: con el cajón abierto la fila puede quedar fuera de la vista. */}
+              {rowMessage[row.llave] && (
+                <p className="cjhecho" role="status">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                  <span>{rowMessage[row.llave]}</span>
+                </p>
+              )}
+              <AvisoError aviso={rowError[row.llave]} onCerrar={() => setRowError((prev) => ({ ...prev, [row.llave]: null }))} className="" />
+              {/* Por qué los botones están apagados: dicho, no adivinado (6.2). */}
+              {ocupado && (
+                <p role="status" className="cjhecho">
+                  <span className="giraA" aria-hidden="true" />
+                  <span>{rowSaving !== null
+                    ? "Guardando… espera a que termine antes de hacer otro cambio."
+                    : "Recalculando… Las acciones se habilitan cuando termine, para no trabajar sobre números viejos."}</span>
+                </p>
+              )}
+
+              {/* La ficha, en SOLO LECTURA: las tres casillas editables se quedan en
+                  su columna de la tabla (6.11). Va DESPUÉS de las acciones (`order`). */}
+              <div className="bloqF">
+                <p className="cjt">La cuota <span>{fmt(row.inscrip)} · {fmt(row.programa)}</span></p>
+                <dl className="ficha">
                   {ficha.map(([k, v]) => (
-                    <Fragment key={k}>
-                      <dt className="text-gray-500 whitespace-nowrap">{k}</dt>
-                      <dd className="text-gray-900 text-right tabular-nums truncate">{v}</dd>
-                    </Fragment>
+                    <Fragment key={k}><dt>{k}</dt><dd className="num">{v}</dd></Fragment>
                   ))}
                 </dl>
-                {(cerrada || yaCobrada) && (
-                  <p className="px-4 pb-2.5 -mt-1 text-[11px] text-gray-400">
-                    {cerrada ? "Cuota cerrada" : "Ya cobrada en el Sistema Financiero"}
-                  </p>
-                )}
+                {(cerrada || yaCobrada) && <p className="tsub">{cerrada ? "Cuota cerrada" : "Ya cobrada en el Sistema Financiero"}</p>}
               </div>
 
-              {/* LA CRONOLOGÍA. Las cuatro fechas que la ficha enseña como cuatro
-                  renglones iguales —vence, pago, cruce, y lo que pasó con el
-                  sobrante o el faltante— puestas en orden. Es lo que convierte la
-                  ficha en una explicación: se lee de dónde salió la diferencia sin
-                  restar nada de cabeza. Sale toda de la misma fila, no se consulta
-                  nada nuevo. */}
-              <div className="border-b border-black/[0.06]">
-                <div className="px-4 py-2 bg-gray-50">
-                  <p className="text-[10.5px] font-semibold uppercase tracking-wider text-gray-600">Cronología</p>
-                </div>
-                <ol className="px-4 py-3 pl-8">
+              {/* LA CRONOLOGÍA: sale toda de la misma fila; un hito sin fecha no entra (5.1). */}
+              <div className="bloqC">
+                <p className="cjt">Cronología</p>
+                <ol className="crono">
                   {crono.map((ev, i) => (
-                    <li key={i} className={`relative ${i < crono.length - 1 ? "pb-3" : ""}`}>
-                      <span className={`absolute -left-[14px] top-[3px] w-2 h-2 rounded-full border-2 ${ev.punto}`} />
-                      {i < crono.length - 1 && (
-                        <span className="absolute -left-[10.5px] top-[13px] bottom-0 w-px bg-gray-200" />
-                      )}
-                      <p className="text-[11.5px] font-semibold text-gray-900">{ev.t1}</p>
-                      <p className="text-[10.5px] text-gray-500 tabular-nums">{ev.t2}</p>
-                    </li>
+                    <li key={i}><i className={ev.punto} />{ev.t1}<small className="num">{ev.t2}</small></li>
                   ))}
                 </ol>
               </div>
@@ -2715,7 +2478,7 @@ export default function CarteraPreventivaView() {
               {/* Los formularios. Son los mismos de antes, palabra por palabra:
                   lo único que cambió es dónde se dibujan y que acá van en una
                   columna en vez de uno al lado del otro. */}
-              <div className="px-4 py-3 flex flex-col gap-3">
+              <div className="accsZ">
                         {cierreOpen[row.llave] && (
                           <div className="animate-fade-in bg-gray-50 border border-gray-200 rounded-lg p-2 space-y-1.5">
                             <label className="block text-[11px] text-gray-500">Fecha de pago</label>
@@ -2728,7 +2491,7 @@ export default function CarteraPreventivaView() {
                             <p className="text-[11px] text-gray-400">Medio: Cartera · Valor: {fmtMonto(parseMonto(cuotaEdits[row.llave] ?? row.valor_cuota))}</p>
                             <button
                               onClick={() => handleCerrarCartera(row)}
-                              disabled={saving}
+                              disabled={ocupado}
                               className="w-full text-xs px-2 py-1.5 rounded-lg bg-brand-700 text-white hover:bg-brand-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
                             >
                               {saving ? "Guardando..." : "Confirmar cierre"}
@@ -2751,7 +2514,7 @@ export default function CarteraPreventivaView() {
                             {descartarLoading[row.llave] ? (
                               <p className="text-xs text-gray-500">Cargando...</p>
                             ) : descartarError[row.llave] ? (
-                              <p className="text-xs text-red-600">{descartarError[row.llave]}</p>
+                              <AvisoError aviso={descartarError[row.llave]} />
                             ) : asociacionesDeLaCuota.length === 0 ? (
                               // Guarda: sin asociación viva, Confirmar cerraría la cuota
                               // sin soltar nada y el pago quedaría comido.
@@ -2774,7 +2537,7 @@ export default function CarteraPreventivaView() {
                                 </p>
                                 <button
                                   onClick={() => handleDescartarYCerrar(row)}
-                                  disabled={savingDyC}
+                                  disabled={ocupado}
                                   className="w-full text-xs px-2 py-1.5 rounded-lg bg-slate-700 text-white hover:bg-slate-800 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
                                 >
                                   {savingDyC ? "Procesando..." : "Confirmar"}
@@ -2845,7 +2608,7 @@ export default function CarteraPreventivaView() {
                             {asociarLoading[row.cruce_access] ? (
                               <p className="text-xs text-gray-500">Cargando...</p>
                             ) : asociarError[row.cruce_access] ? (
-                              <p className="text-xs text-red-600">{asociarError[row.cruce_access]}</p>
+                              <AvisoError aviso={asociarError[row.cruce_access]} />
                             ) : (
                               <>
                                 {(() => {
@@ -2904,10 +2667,10 @@ export default function CarteraPreventivaView() {
                                               {puedeAsociarPago && (<>
                                                 <button
                                                   onClick={() => handleAsociar(row, pago, montoTodo)}
-                                                  disabled={savingAction}
+                                                  disabled={ocupado}
                                                   className="px-2 py-1 rounded-lg bg-brand-700 text-white font-medium hover:bg-brand-800 disabled:opacity-50"
                                                 >
-                                                  {cuotaRestante && cuotaRestante < pago.restante ? "Todo lo que falta" : "Todo"}
+                                                  {savingAction ? "Guardando…" : cuotaRestante && cuotaRestante < pago.restante ? "Todo lo que falta" : "Todo"}
                                                 </button>
                                                 <input
                                                   type="text"
@@ -2923,7 +2686,7 @@ export default function CarteraPreventivaView() {
                                                     const monto = parseMonto(montoOtroValor[otroValorKey]);
                                                     if (Number.isFinite(monto) && monto > 0) handleAsociar(row, pago, monto);
                                                   }}
-                                                  disabled={savingAction}
+                                                  disabled={ocupado}
                                                   className="px-2 py-1 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50"
                                                 >
                                                   OK
@@ -2988,7 +2751,7 @@ export default function CarteraPreventivaView() {
                                                           />
                                                           <button
                                                             onClick={() => handleEnviarSaldo(row, pago, docDestino, montoEnvio)}
-                                                            disabled={savingEnvio || !montoValido}
+                                                            disabled={ocupado || !montoValido}
                                                             title={montoValido ? undefined : `A este pago solo le quedan ${fmtMonto(pago.restante)}`}
                                                             className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-700 text-white hover:bg-indigo-800 disabled:opacity-50"
                                                           >
@@ -3003,7 +2766,7 @@ export default function CarteraPreventivaView() {
                                                     )
                                                   )}
                                                   {enviarError[key] && (
-                                                    <p className="text-[11px] text-red-600">{enviarError[key]}</p>
+                                                    <AvisoError aviso={enviarError[key]} onCerrar={() => setEnviarError((prev) => ({ ...prev, [key]: null }))} />
                                                   )}
                                                 </div>
                                               )}
@@ -3079,7 +2842,7 @@ export default function CarteraPreventivaView() {
                                           {Number(saldo.disponible) === Number(saldo.monto) && (
                                             <button
                                               onClick={() => handleDeshacerTraslado(row, saldo)}
-                                              disabled={rowSaving === `deshacer:${saldo.id}`}
+                                              disabled={ocupado}
                                               className="text-[11px] px-1.5 py-0.5 rounded border border-indigo-300 text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
                                             >
                                               {rowSaving === `deshacer:${saldo.id}` ? "..." : "Deshacer envío"}
@@ -3101,10 +2864,10 @@ export default function CarteraPreventivaView() {
                                         {puedeAsociarSaldo && (<>
                                           <button
                                             onClick={() => handleAsociarSaldo(row, saldo, montoTodo)}
-                                            disabled={savingAction}
+                                            disabled={ocupado}
                                             className="px-2 py-1 rounded-lg bg-brand-700 text-white font-medium hover:bg-brand-800 disabled:opacity-50"
                                           >
-                                            {cuotaRestante && cuotaRestante < saldo.disponible ? "Todo lo que falta" : "Todo"}
+                                            {savingAction ? "Guardando…" : cuotaRestante && cuotaRestante < saldo.disponible ? "Todo lo que falta" : "Todo"}
                                           </button>
                                           <input
                                             type="text"
@@ -3120,7 +2883,7 @@ export default function CarteraPreventivaView() {
                                               const monto = parseMonto(saldoOtroValor[otroKey]);
                                               if (Number.isFinite(monto) && monto > 0) handleAsociarSaldo(row, saldo, monto);
                                             }}
-                                            disabled={savingAction}
+                                            disabled={ocupado}
                                             className="px-2 py-1 rounded-lg border border-gray-300 text-gray-600 hover:bg-gray-50 disabled:opacity-50"
                                           >
                                             OK
@@ -3182,7 +2945,7 @@ export default function CarteraPreventivaView() {
                                                     />
                                                     <button
                                                       onClick={() => handleEnviarSaldoFavor(row, saldo, envKey, docDest, montoEnvio)}
-                                                      disabled={savingEnvio || !montoValido}
+                                                      disabled={ocupado || !montoValido}
                                                       title={montoValido ? undefined : `Ese saldo solo tiene ${fmtMonto(saldo.disponible)} disponibles`}
                                                       className="text-[11px] px-1.5 py-0.5 rounded bg-indigo-700 text-white hover:bg-indigo-800 disabled:opacity-50"
                                                     >
@@ -3198,7 +2961,7 @@ export default function CarteraPreventivaView() {
                                               )
                                             )}
                                             {enviarError[envKey] && (
-                                              <p className="text-[11px] text-red-600">{enviarError[envKey]}</p>
+                                              <AvisoError aviso={enviarError[envKey]} onCerrar={() => setEnviarError((prev) => ({ ...prev, [envKey]: null }))} />
                                             )}
                                           </div>
                                         )}
@@ -3217,7 +2980,7 @@ export default function CarteraPreventivaView() {
                             {descartarLoading[row.llave] ? (
                               <p className="text-xs text-gray-500">Cargando...</p>
                             ) : descartarError[row.llave] ? (
-                              <p className="text-xs text-red-600">{descartarError[row.llave]}</p>
+                              <AvisoError aviso={descartarError[row.llave]} />
                             ) : (descartarData[row.llave] || []).length === 0 ? (
                               <p className="text-[11px] text-gray-500">No hay pagos asociados a descartar.</p>
                             ) : (
@@ -3230,7 +2993,7 @@ export default function CarteraPreventivaView() {
                                     </p>
                                     <button
                                       onClick={() => handleDescartarPago(row, asociacion)}
-                                      disabled={savingAction}
+                                      disabled={ocupado}
                                       className="text-[11px] px-1.5 py-0.5 rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
                                     >
                                       {savingAction ? "..." : "Descartar"}
@@ -3248,18 +3011,22 @@ export default function CarteraPreventivaView() {
                 larga quedaban debajo de todo. El pie solo existe si hay algo que
                 apretar — una cuota sin acciones no muestra una barra vacía. */}
             {acciones.length > 0 && (
-              <div className="shrink-0 border-t border-black/[0.06] bg-white px-4 py-2.5 flex flex-wrap gap-1.5">
-                {acciones.map((accion) => (
-                  <button
-                    key={accion.key}
-                    onClick={accion.onClick}
-                    disabled={saving}
-                    title={accion.title}
-                    className={`text-xs px-2.5 py-1.5 rounded-lg border border-gray-300 hover:bg-gray-50 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50 ${accion.className}`}
-                  >
-                    {accion.label}
-                  </button>
-                ))}
+              <div className="cjpie">
+                <p className="cjt">Qué le puedes hacer</p>
+                <div className={`accs ${ocupado ? "bloq" : ""}`}>
+                  {acciones.map((accion) => (
+                    <button
+                      key={accion.key}
+                      type="button"
+                      onClick={accion.onClick}
+                      disabled={saving || (ocupado && accion.guarda)}
+                      aria-expanded={accion.label.startsWith("Ocultar") || undefined}
+                      className={`accb ${accion.className.includes("red") ? "peligro" : ""} ${accion.label.startsWith("✓") ? "hecha" : ""} ${accion.label.startsWith("Ocultar") ? "abierta" : ""}`}
+                    >
+                      <span className="at"><b>{accion.label}</b>{accion.title && <small>{accion.title}</small>}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </>

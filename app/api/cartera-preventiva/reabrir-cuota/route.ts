@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // Reabrir UNA cuota cerrada por el cierre de verdad — el que tiene pago
@@ -37,13 +38,15 @@ export async function POST(req: NextRequest) {
 
   const body  = await req.json().catch(() => ({}));
   const llave = typeof body?.llave === "string" ? body.llave : "";
-  if (!llave) return NextResponse.json({ error: "llave requerida" }, { status: 400 });
+  if (!llave) return rechazo("llave requerida", { ruta: "cartera-preventiva/reabrir-cuota", user }, { status: 400 });
 
   const fallo = (error: string, status: number) => {
     // Se loguea también el rechazo, para que "sin entrada en la bitácora"
     // signifique de verdad "no pasó nada" (patrón de `descartar-pago`).
     logAudit({ user_email: user.email ?? "unknown", action: "reabrir_cuota", filters: { llave, error }, result_count: 0 });
-    return NextResponse.json({ error }, { status });
+    return status >= 500
+      ? errorDeBase({ message: error }, { ruta: "cartera-preventiva/reabrir-cuota", user })
+      : rechazo(error, { ruta: "cartera-preventiva/reabrir-cuota", user }, { status });
   };
 
   const supabase = createAdminClient();

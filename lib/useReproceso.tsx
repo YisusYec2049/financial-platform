@@ -1,6 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import AvisoError from "@/components/AvisoError";
+import type { Aviso } from "@/lib/aviso";
 
 const POLL_MS  = 5000;
 /** Margen antes de creerle a un status que todavía no dice "running" (el VPS tarda un instante en marcarlo). */
@@ -29,6 +32,12 @@ const MAX_MS   = 15 * 60 * 1000;
 export function useReproceso(onDone?: () => void) {
   const [reprocesando, setReprocesando] = useState(false);
   const [recalculando, setRecalculando] = useState<Set<string>>(new Set());
+  // Cuando la orden no llega al VPS. Hasta el 2/12 el `.catch` se la tragaba y la
+  // pantalla se veía igual que si hubiera funcionado (Overview: TRIGGER_TOKEN, y el
+  // "No se pudo contactar el servicio" del 6/11). El cambio SÍ quedó guardado: lo
+  // que falta es el recálculo, y eso es lo que el aviso tiene que decir.
+  const [avisoReproceso, setAvisoReproceso] = useState<Aviso | null>(null);
+  const ultimaOrdenRef = useRef<{ matchingKey?: string } | undefined>(undefined);
 
   const pollRef      = useRef<ReturnType<typeof setInterval> | null>(null);
   const startedAtRef = useRef(0);
@@ -124,6 +133,8 @@ export function useReproceso(onDone?: () => void) {
    */
   const fireTrigger = useCallback((clave?: string, opciones?: { matchingKey?: string }) => {
     setReprocesando(true);
+    setAvisoReproceso(null);
+    ultimaOrdenRef.current = opciones;
     if (clave) setRecalculando((prev) => new Set(prev).add(clave));
     fetch("/api/cruce/reproceso", {
       method: "POST",
@@ -141,6 +152,13 @@ export function useReproceso(onDone?: () => void) {
         stopPolling();
         setReprocesando(false);
         setRecalculando(new Set());
+        setAvisoReproceso({
+          origen: "servidor",
+          titulo: "El servidor del cruce no recibió la orden",
+          que: "Tu cambio sí se guardó. Lo que no arrancó es el recálculo, así que los números todavía no cambian.",
+          hacer: "Vuelve a intentarlo en un minuto. No hace falta repetir el cambio.",
+          guardado: true,
+        });
       });
   }, [startPolling, stopPolling]);
 
@@ -157,14 +175,30 @@ export function useReproceso(onDone?: () => void) {
       </span>
     ) : null;
 
-  const reprocesoBadge = reprocesando ? (
+  const reintentar = () => fireTrigger(undefined, ultimaOrdenRef.current);
+
+  // Por portal: el shell le pone un transform a la página y un `fixed` de adentro
+  // dejaría de anclarse a la ventana (Invariantes 6.10).
+  const tarjetaAviso = avisoReproceso && typeof document !== "undefined" ? createPortal(
+    <div className="fixed bottom-5 right-5 z-50 w-[22rem] max-w-[calc(100vw-2.5rem)]">
+      <AvisoError
+        className="shadow-xl"
+        aviso={avisoReproceso}
+        onCerrar={() => setAvisoReproceso(null)}
+        accion={{ texto: "Volver a intentar el recálculo", onClick: reintentar }}
+      />
+    </div>,
+    document.body,
+  ) : null;
+
+  const reprocesoBadge = tarjetaAviso ?? (reprocesando ? (
     <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 bg-white/95 backdrop-blur border border-gray-200 shadow-lg rounded-full pl-3 pr-4 py-2 animate-fade-in">
       <svg className="w-3.5 h-3.5 animate-spin text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
       </svg>
       <span className="text-xs font-medium text-gray-700">Reprocesando…</span>
     </div>
-  ) : null;
+  ) : null);
 
-  return { fireTrigger, reprocesando, reprocesoBadge, isRecalculando, marcaFila };
+  return { fireTrigger, reprocesando, reprocesoBadge, isRecalculando, marcaFila, avisoReproceso };
 }

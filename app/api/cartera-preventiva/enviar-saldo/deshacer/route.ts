@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // "Deshacer envío": un documento mal escrito manda plata a la pantalla de un
@@ -25,7 +26,7 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const saldoId = Number(body?.saldo_id);
   if (!Number.isFinite(saldoId)) {
-    return NextResponse.json({ error: "saldo_id es requerido" }, { status: 400 });
+    return rechazo("saldo_id es requerido", { ruta: "cartera-preventiva/enviar-saldo/deshacer", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -55,7 +56,7 @@ export async function POST(req: NextRequest) {
       filters: { ...filtros, view: "deshacer_traslado_saldo", error: error.message },
       result_count: 0,
     });
-    return NextResponse.json({ error: error.message }, { status: 409 });
+    return errorDeBase(error, { ruta: "cartera-preventiva/enviar-saldo/deshacer", user });
   }
 
   logAudit({

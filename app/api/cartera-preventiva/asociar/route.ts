@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 import { fetchSellados } from "@/lib/sellados";
 import { fetchCerradasManual, ERROR_CERRADA_POR_CARTERA } from "@/lib/cerradasManual";
@@ -94,13 +95,13 @@ async function restantePorPago(
 // en consolidated_transactions (verificado con datos reales: doc 1004376520
 // aparece igual en ambas tablas).
 export async function GET(req: NextRequest) {
-  const { response } = await requireAuth(req);
+  const { user, response } = await requireAuth(req);
   if (response) return response;
 
   const { searchParams } = new URL(req.url);
   const documento = searchParams.get("documento")?.trim();
   if (!documento) {
-    return NextResponse.json({ error: "documento es requerido" }, { status: 400 });
+    return rechazo("documento es requerido", { ruta: "cartera-preventiva/asociar", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -120,7 +121,7 @@ export async function GET(req: NextRequest) {
     // filtro de siempre las dejaba fuera: el botón se ofrecía y el panel abría sin
     // ninguna cuota a la que asociar la plata. Son el destino de esa asociación.
     .or(`fecha_pago.is.null,notificacion.like.${LIKE_PAGO_SIN_APLICAR}`);
-  if (insError) return NextResponse.json({ error: insError.message }, { status: 500 });
+  if (insError) return errorDeBase(insError, { ruta: "cartera-preventiva/asociar", user });
 
   // ⚠️ Y fuera las cuotas que alguien acaba de declarar "pagada por Cartera". El
   // filtro de arriba no las ve: el cierre vive en `cartera_preventiva_overrides` y
@@ -133,24 +134,24 @@ export async function GET(req: NextRequest) {
     supabase,
     (inscripciones || []).map((i) => i.llave as string),
   );
-  if (cerrError) return NextResponse.json({ error: cerrError }, { status: 500 });
+  if (cerrError) return errorDeBase({ message: cerrError }, { ruta: "cartera-preventiva/asociar", user });
   const destinos = (inscripciones || []).filter((i) => !cerradas.has(i.llave as string));
 
   const { data: pagos, error: pagosError } = await supabase
     .from("consolidated_transactions")
     .select("matching_key, payment_amount, payment_date, transaction_code_1")
     .eq("identification", documento);
-  if (pagosError) return NextResponse.json({ error: pagosError.message }, { status: 500 });
+  if (pagosError) return errorDeBase(pagosError, { ruta: "cartera-preventiva/asociar", user });
 
   const matchingKeys = (pagos || []).map((p) => p.matching_key as string);
 
   const { restante: comprometido, error: compError } = await restantePorPago(supabase, matchingKeys);
-  if (compError) return NextResponse.json({ error: compError }, { status: 500 });
+  if (compError) return errorDeBase({ message: compError }, { ruta: "cartera-preventiva/asociar", user });
 
   // Un pago sellado no se ofrece: ya cerró su ventana de aplicación y el pipeline
   // no lo vuelve a mover. El sello vive en cruce_cartera, no en el consolidado.
   const { sellados, error: selError } = await fetchSellados(supabase, matchingKeys);
-  if (selError) return NextResponse.json({ error: selError }, { status: 500 });
+  if (selError) return errorDeBase({ message: selError }, { ruta: "cartera-preventiva/asociar", user });
 
   const pagosConRestante = (pagos || [])
     .filter((p) => !sellados.has(p.matching_key as string))
@@ -179,7 +180,7 @@ export async function POST(req: NextRequest) {
   const monto         = Number(body?.monto);
 
   if (!matchingKey || !llave || !Number.isFinite(monto) || monto <= 0) {
-    return NextResponse.json({ error: "matching_key, llave y monto (> 0) son requeridos" }, { status: 400 });
+    return rechazo("matching_key, llave y monto (> 0) son requeridos", { ruta: "cartera-preventiva/asociar", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -193,13 +194,13 @@ export async function POST(req: NextRequest) {
     .select("matching_key, payment_amount")
     .eq("matching_key", matchingKey)
     .maybeSingle();
-  if (pagoError) return NextResponse.json({ error: pagoError.message }, { status: 500 });
+  if (pagoError) return errorDeBase(pagoError, { ruta: "cartera-preventiva/asociar", user });
   if (!pago) {
-    return NextResponse.json({ error: "No se encontró el pago en el consolidado." }, { status: 404 });
+    return rechazo("No se encontró el pago en el consolidado.", { ruta: "cartera-preventiva/asociar", user }, { status: 404 });
   }
 
   const { sellados, error: selError } = await fetchSellados(supabase, [matchingKey]);
-  if (selError) return NextResponse.json({ error: selError }, { status: 500 });
+  if (selError) return errorDeBase({ message: selError }, { ruta: "cartera-preventiva/asociar", user });
   const selladoAt = sellados.get(matchingKey);
   if (selladoAt) {
     return NextResponse.json(
@@ -213,13 +214,13 @@ export async function POST(req: NextRequest) {
   // pantalla puede llevar minutos abierta, y el cierre puede haber ocurrido en otra
   // pestaña entre que se pintó el panel y que se apretó Guardar.
   const { cerradas, error: cerrError } = await fetchCerradasManual(supabase, [llave]);
-  if (cerrError) return NextResponse.json({ error: cerrError }, { status: 500 });
+  if (cerrError) return errorDeBase({ message: cerrError }, { ruta: "cartera-preventiva/asociar", user });
   if (cerradas.has(llave)) {
-    return NextResponse.json({ error: ERROR_CERRADA_POR_CARTERA }, { status: 409 });
+    return rechazo(ERROR_CERRADA_POR_CARTERA, { ruta: "cartera-preventiva/asociar", user }, { hacer: "Reábrela desde su cajón antes de asociarle plata." });
   }
 
   const { restante: comprometido, error: compError } = await restantePorPago(supabase, [matchingKey]);
-  if (compError) return NextResponse.json({ error: compError }, { status: 500 });
+  if (compError) return errorDeBase({ message: compError }, { ruta: "cartera-preventiva/asociar", user });
   const restante = Number(pago.payment_amount) - (comprometido.get(matchingKey) ?? 0);
   if (monto > restante + TOLERANCIA) {
     return NextResponse.json(
@@ -236,7 +237,7 @@ export async function POST(req: NextRequest) {
     .from("pago_asociaciones")
     .insert({ matching_key: matchingKey, llave, monto, origen: "manual" });
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "cartera-preventiva/asociar", user });
 
   logAudit({
     user_email: user.email ?? "unknown",

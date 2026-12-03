@@ -1,17 +1,66 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef, useLayoutEffect } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
 import { useSessionState } from "@/lib/useSessionState";
 import { useReproceso } from "@/lib/useReproceso";
+import { useAbreCierra } from "@/lib/useAbreCierra";
+import "@/styles/rediseno/identificacion.css";
+import AvisoError from "@/components/AvisoError";
+import { avisoDe, errorDeRespuesta, type Aviso } from "@/lib/aviso";
 import CruceExcepcionesView, { type CruceExcepcionesViewRef } from "@/components/CruceExcepcionesView";
 
-type TriggerStatus = "idle" | "running" | "done";
+type TriggerStatus = "idle" | "arrancando" | "running" | "done";
 
-function TriggerCruceButton({ onDone }: { onDone: () => void }) {
+/** Cuántas consultas de estado seguidas pueden fallar antes de avisar (4 s cada una). */
+const FALLOS_ANTES_DE_AVISAR = 3;
+/** Tope duro del seguimiento: la cadena con Drive tarda 2-5 min; con una corrida encolada encima, más. */
+const SEGUIMIENTO_MAX_MS = 15 * 60 * 1000;
+
+const AVISO_SEGUIMIENTO: Aviso = {
+  origen: "conexion", titulo: "Perdimos el seguimiento de la actualización",
+  que: "La actualización sí arrancó y puede seguir corriendo. Lo que se cortó fue la conexión para saber cuándo termina.",
+  hacer: "No la vuelvas a apretar. La pantalla sigue preguntando sola; si en unos minutos no cambia, recarga la página.",
+  guardado: true,
+};
+
+function avisoDeSalida(exitCode: number): Aviso {
+  // 🔴 3 es el freno a propósito de sync_cartera.py: un archivo de cruce ilegible,
+  // NINGÚN pago procesado (Invariantes 6.8). No se averigua cuál: el pipeline ya lo
+  // anotó y sale en Cargar archivos.
+  if (exitCode === 3) return {
+    origen: "archivo", titulo: "La actualización se frenó: un archivo no se pudo leer",
+    que: "Ningún pago se procesó. Lo que ves sigue siendo la corrida anterior.",
+    hacer: "Ve a «Cargar archivos», quita el archivo en rojo y sube el correcto. Después vuelve a actualizar.",
+    guardado: false,
+  };
+  return {
+    origen: "servidor", titulo: "La actualización terminó con errores",
+    que: "Puede que parte de los datos no se haya actualizado.",
+    hacer: `Vuelve a intentarlo en un minuto. Si se repite, avisa con una captura (salida ${exitCode}).`,
+    guardado: null,
+  };
+}
+
+/**
+ * "Actualizar cruce": se bloquea y gira hasta que la corrida termina (pedido del 2/12/2026).
+ * 🔴 Una consulta de estado fallida YA NO corta el seguimiento: hasta el 2/12 un solo
+ * tropiezo de red apagaba el botón como si nada, y la persona volvía a apretar con la
+ * corrida todavía en marcha (Deuda Técnica #7). Ahora tolera tres seguidos, después
+ * avisa *sin* soltar el botón, y sigue preguntando hasta el tope.
+ */
+function TriggerCruceButton({ onDone, onAviso }: { onDone: () => void; onAviso: (a: Aviso | null) => void }) {
   const [status, setStatus]   = useState<TriggerStatus>("idle");
   const [message, setMessage] = useState("");
   const pollRef               = useRef<ReturnType<typeof setInterval> | null>(null);
+  const fallosRef             = useRef(0);
+  const inicioRef             = useRef(0);
+  const enCursoRef            = useRef(false);
+  // La vista los pasa como funciones nuevas en cada render: por ref, para que el
+  // intervalo y el re-enganche al montar no se rearmen con cada pintada.
+  const onDoneRef             = useRef(onDone);
+  const onAvisoRef            = useRef(onAviso);
+  useEffect(() => { onDoneRef.current = onDone; onAvisoRef.current = onAviso; });
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
@@ -19,104 +68,105 @@ function TriggerCruceButton({ onDone }: { onDone: () => void }) {
 
   useEffect(() => stopPolling, [stopPolling]);
 
+  const terminar = useCallback(() => {
+    stopPolling();
+    enCursoRef.current = false;
+  }, [stopPolling]);
+
   const startPolling = useCallback(() => {
     stopPolling();
+    fallosRef.current = 0;
+    inicioRef.current = Date.now();
     pollRef.current = setInterval(async () => {
+      if (Date.now() - inicioRef.current > SEGUIMIENTO_MAX_MS) {
+        terminar();
+        setStatus("idle");
+        onDoneRef.current();
+        return;
+      }
       try {
         const res  = await fetch("/api/cruce/trigger/status");
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Error al consultar el estado");
+        if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo consultar el estado");
+        if (fallosRef.current >= FALLOS_ANTES_DE_AVISAR) onAvisoRef.current(null);
+        fallosRef.current = 0;
 
         if (json.status === "done") {
-          stopPolling();
-          setStatus("done");
-          setMessage(json.exit_code === 0 ? "Cruce actualizado" : "El cruce terminó con errores");
-          onDone();
-          setTimeout(() => setStatus("idle"), 3000);
+          terminar();
+          if (json.exit_code === 0) {
+            setStatus("done");
+            setMessage("Cruce actualizado");
+            setTimeout(() => { setStatus("idle"); setMessage(""); }, 4000);
+          } else {
+            setStatus("idle");
+            onAvisoRef.current(avisoDeSalida(Number(json.exit_code)));
+          }
+          onDoneRef.current();
         }
-      } catch (err) {
-        stopPolling();
-        setStatus("idle");
-        setMessage(err instanceof Error ? err.message : "Error inesperado");
+      } catch {
+        fallosRef.current += 1;
+        if (fallosRef.current === FALLOS_ANTES_DE_AVISAR) onAvisoRef.current(AVISO_SEGUIMIENTO);
       }
     }, 4000);
-  }, [stopPolling, onDone]);
+  }, [stopPolling, terminar]);
+
+  // Al volver a la pantalla con una corrida en marcha, el botón se re-engancha en vez
+  // de ofrecerse para apretarlo otra vez.
+  useEffect(() => {
+    (async () => {
+      try {
+        const res  = await fetch("/api/cruce/trigger/status");
+        const json = await res.json();
+        if (res.ok && json.status === "running" && !enCursoRef.current) {
+          enCursoRef.current = true;
+          setStatus("running");
+          startPolling();
+        }
+      } catch { /* sin estado: el botón queda disponible */ }
+    })();
+  }, [startPolling]);
 
   const handleClick = async () => {
-    setStatus("running");
+    if (enCursoRef.current) return;
+    enCursoRef.current = true;
+    setStatus("arrancando");
     setMessage("");
+    onAvisoRef.current(null);
     try {
       const statusRes  = await fetch("/api/cruce/trigger/status");
-      const statusJson = await statusRes.json();
-      if (statusJson.status !== "running") {
+      const statusJson = await statusRes.json().catch(() => null);
+      if (statusJson?.status !== "running") {
         const res  = await fetch("/api/cruce/trigger", { method: "POST" });
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "No se pudo iniciar la actualización");
+        if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo iniciar la actualización");
       }
+      setStatus("running");
       startPolling();
     } catch (err) {
+      enCursoRef.current = false;
       setStatus("idle");
-      setMessage(err instanceof Error ? err.message : "Error inesperado");
+      const a = avisoDe(err);
+      // Sin respuesta del todo (TypeError) la orden ni salió de este computador.
+      onAvisoRef.current(a.origen === "conexion" ? { ...a, titulo: "No hubo conexión para enviar la orden", que: "No se actualizó nada." } : a);
     }
   };
 
+  const ocupado = status === "arrancando" || status === "running";
   return (
-    <div className="flex items-center gap-2">
-      {message && (
-        <span className="text-xs text-gray-500">{message}</span>
-      )}
+    <>
+      {message && <span className="okmsg" role="status">{message}</span>}
       <button
+        type="button"
         onClick={handleClick}
-        disabled={status === "running"}
-        className="flex items-center gap-1.5 text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3.5 py-1.5 rounded-full active:scale-95 transition-all duration-200 ease-(--ease-spring)"
+        disabled={ocupado}
+        aria-disabled={ocupado}
+        title={ocupado ? "Espera a que termine la actualización" : "Trae los archivos nuevos y vuelve a cruzar"}
+        className={`btn2 gira-h ${ocupado ? "ocupado" : ""}`}
       >
-        <svg className={`w-3.5 h-3.5 ${status === "running" ? "animate-spin" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-        </svg>
-        {status === "running" ? "Actualizando..." : "Actualizar cruce"}
+        <svg className={ocupado ? "giro" : ""} width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4" /><path d="M21 3v6h-6" /></svg>
+        {status === "arrancando" ? "Enviando la orden…" : status === "running" ? "Actualizando cruce…" : "Actualizar cruce"}
       </button>
-    </div>
-  );
-}
-
-function SegmentedControl({
-  value,
-  onChange,
-  options,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  options: { value: string; label: string }[];
-}) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [indicator, setIndicator] = useState({ left: 0, width: 0 });
-
-  useLayoutEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    const active = container.querySelector<HTMLButtonElement>(`[data-value="${value}"]`);
-    if (active) setIndicator({ left: active.offsetLeft, width: active.offsetWidth });
-  }, [value, options]);
-
-  return (
-    <div ref={containerRef} className="relative inline-flex bg-gray-100 rounded-xl p-1 gap-1">
-      <div
-        className="absolute top-1 bottom-1 rounded-lg bg-white shadow-sm transition-all duration-300 ease-(--ease-spring)"
-        style={{ left: indicator.left, width: indicator.width }}
-      />
-      {options.map((opt) => (
-        <button
-          key={opt.value}
-          data-value={opt.value}
-          onClick={() => onChange(opt.value)}
-          className={`relative z-10 px-4 py-1.5 text-sm font-medium rounded-lg whitespace-nowrap transition-colors duration-200 ${
-            value === opt.value ? "text-gray-900" : "text-gray-500 hover:text-gray-700"
-          }`}
-        >
-          {opt.label}
-        </button>
-      ))}
-    </div>
+    </>
   );
 }
 
@@ -210,8 +260,23 @@ type CruceRow = {
  */
 type EditState = { incp: string; correo_2: string; nombre: string; metodo_de_pago: string; ci: string };
 
+/** Las carpetas de excepción, en el orden de la bandeja. Los valores son `excepcion_motivo`. */
+const MOTIVOS_BANDEJA: [string, string][] = [
+  ["sin_cruce", "Sin cruce"],
+  ["cruce_ambiguo", "Cruce ambiguo"],
+  ["cruce_discrepante", "Discrepante"],
+  ["sin_identificar_pagador", "Pagador sin identificar"],
+  ["cruce_unico", "Solo Correo(2)"],
+  ["pendiente_asignar_incp", "Falta asignar INCP"],
+];
+
 export default function CruceView() {
-  const [tab, setTab]                     = useState<"todas" | "excepciones">("todas");
+  // La carpeta de la bandeja: "todas" (las cruzadas) o "exc:<motivo>" ("exc:" = todas
+  // las excepciones, "exc:no_identificable" = las cerradas a mano).
+  const [bandeja, setBandeja]             = useSessionState("cruce.bandeja", "exc:");
+  const tab: "todas" | "excepciones"      = bandeja === "todas" ? "todas" : "excepciones";
+  const motivoExc                         = bandeja.startsWith("exc:") ? bandeja.slice(4) : "";
+  const [conteos, setConteos]             = useState<Record<string, number> | null>(null);
   const [data, setData]                   = useState<CruceRow[]>([]);
   const [total, setTotal]                 = useState(0);
   const [page, setPage]                   = useState(1);
@@ -225,13 +290,17 @@ export default function CruceView() {
   const [sinCrucePreventiva, setSinCrucePreventiva] = useSessionState("cruce.sinCrucePreventiva", false);
   const [wompiTipo, setWompiTipo]         = useSessionState("cruce.wompiTipo", "");
   const [methods, setMethods]             = useState<{ label: string; value: string }[]>([]);
-  const [fetchError, setFetchError]       = useState("");
-  const [dropdownOpen, setDropdownOpen]   = useState(false);
-  const [wompiDropdownOpen, setWompiDropdownOpen] = useState(false);
+  const [fetchError, setFetchError]       = useState<Aviso | null>(null);
+  const [fetchNota, setFetchNota]         = useState("");
+  const [avisoCruce, setAvisoCruce]       = useState<Aviso | null>(null);
+  const dl                                = useAbreCierra(300);
+  const wompiDl                           = useAbreCierra(300);
+  const panel                             = useAbreCierra(400);
   const [edits, setEdits]                 = useState<Record<string, EditState>>({});
   const [savingKey, setSavingKey]         = useState<string | null>(null);
+  const guardandoRef                      = useRef(false);
   const [rowMessage, setRowMessage]       = useState<Record<string, string>>({});
-  const [rowError, setRowError]           = useState<Record<string, string>>({});
+  const [rowError, setRowError]           = useState<Record<string, Aviso | null>>({});
   const searchTimeout                     = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortControllerRef                = useRef<AbortController | null>(null);
   const tableContainerRef                 = useRef<HTMLDivElement>(null);
@@ -269,7 +338,8 @@ export default function CruceView() {
     const signal = abortControllerRef.current.signal;
 
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     const params = new URLSearchParams();
     if (search)        params.set("search", search);
     if (paymentMethod) params.set("payment_method", paymentMethod);
@@ -284,12 +354,12 @@ export default function CruceView() {
     try {
       const res  = await fetch(`/api/cruce?${params}`, { signal });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al cargar datos");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudieron cargar los pagos");
       setData(json.data || []);
       setTotal(json.count || 0);
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;
-      setFetchError(err instanceof Error ? err.message : "Error inesperado");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
@@ -310,16 +380,26 @@ export default function CruceView() {
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setDropdownOpen(false);
-      }
-      if (wompiDropdownRef.current && !wompiDropdownRef.current.contains(e.target as Node)) {
-        setWompiDropdownOpen(false);
-      }
+      if (dl.abierto && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) dl.cerrar();
+      if (wompiDl.abierto && wompiDropdownRef.current && !wompiDropdownRef.current.contains(e.target as Node)) wompiDl.cerrar();
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [dl, wompiDl]);
+
+  // Los números de la bandeja. Se piden al montar y cada vez que algo pudo moverlos
+  // (una corrida, una corrección en una excepción). Si fallan, la bandeja sale sin
+  // números: no es un dato que justifique un aviso.
+  const fetchConteos = useCallback(async () => {
+    try {
+      const res = await fetch("/api/cruce/exceptions?solo_conteos=1");
+      const json = await res.json();
+      if (res.ok) setConteos(json.conteos ?? null);
+    } catch { /* sin números */ }
   }, []);
+  useEffect(() => {
+    (async () => { await fetchConteos(); })();
+  }, [fetchConteos]);
 
   const buildDownloadParams = () => {
     const params = new URLSearchParams();
@@ -335,40 +415,40 @@ export default function CruceView() {
   };
 
   const downloadExcel = async () => {
-    setDropdownOpen(false);
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     try {
       const res  = await fetch(`/api/cruce/download?${buildDownloadParams()}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo descargar el archivo");
       const allRows = conColumnasDeRenglon(json.data || []);
       if (json.truncated) {
-        setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros para acotar la búsqueda.");
+        setFetchNota("Se descargaron las primeras 50.000 filas. Usa los filtros para acotar la búsqueda.");
       }
       buildXlsx(allRows, `cruce_cartera_${new Date().toISOString().slice(0, 10)}.xlsx`, "Cruce de Cartera");
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Error al descargar el archivo");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
   };
 
   const downloadCSV = async () => {
-    setDropdownOpen(false);
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     try {
       const res  = await fetch(`/api/cruce/download?${buildDownloadParams()}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo descargar el archivo");
       if (json.truncated) {
-        setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros para acotar la búsqueda.");
+        setFetchNota("Se descargaron las primeras 50.000 filas. Usa los filtros para acotar la búsqueda.");
       }
       const rows = conColumnasDeRenglon(json.data || []);
       buildCsv(rows, `cruce_cartera_${new Date().toISOString().slice(0, 10)}.csv`);
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Error al descargar el archivo");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
@@ -380,9 +460,10 @@ export default function CruceView() {
   // marca de apartado: las columnas del consolidado + una sola que dice el método.
   // Usa el filtro reg_from/reg_to de la vista si está puesto; si no, hoy.
   const downloadWompiReport = async (format: "excel" | "csv") => {
-    setWompiDropdownOpen(false);
+    wompiDl.cerrar();
     setLoading(true);
-    setFetchError("");
+    setFetchError(null);
+    setFetchNota("");
     try {
       const hoy = new Date().toISOString().slice(0, 10);
       const rf = regFrom || hoy;
@@ -390,13 +471,13 @@ export default function CruceView() {
       const params = new URLSearchParams({ reg_from: rf, reg_to: rt });
       const res  = await fetch(`/api/cruce/wompi-report/download?${params}`);
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al descargar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo descargar el archivo");
       if (json.truncated) {
-        setFetchError("Se descargaron las primeras 50,000 filas. Usa los filtros para acotar la búsqueda.");
+        setFetchNota("Se descargaron las primeras 50.000 filas. Usa los filtros para acotar la búsqueda.");
       }
       const rows: Record<string, unknown>[] = json.data || [];
       if (rows.length === 0) {
-        setFetchError("No hay pagos WOMPI para ese día (fecha de ingreso).");
+        setFetchNota("No hay pagos WOMPI para ese día (fecha de ingreso).");
         return;
       }
       // Una sola columna legible al frente. `metodo_de_pago` la llena el pipeline en
@@ -457,7 +538,7 @@ export default function CruceView() {
       if (format === "excel") buildXlsx(enriched, `wompi_del_dia_${rt}.xlsx`, "WOMPI del día");
       else buildCsv(enriched, `wompi_del_dia_${rt}.csv`);
     } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Error al descargar el archivo");
+      setFetchError(avisoDe(err));
     } finally {
       setLoading(false);
     }
@@ -474,6 +555,7 @@ export default function CruceView() {
   const handleTriggerDone = () => {
     if (tab === "todas") fetchData(page);
     else excepcionesRef.current?.refresh();
+    fetchConteos();
   };
 
   // El pipeline corre 1 vez al día: corregir el INCP de una fila ya cruzada tiene que poder
@@ -510,8 +592,11 @@ export default function CruceView() {
 
   const handleSaveCruce = async (row: CruceRow) => {
     const edit = getEdit(row);
+    // Un guardado a la vez; el ref frena el doble clic antes de que se pinte el botón apagado.
+    if (guardandoRef.current) return;
+    guardandoRef.current = true;
     setSavingKey(row.matching_key);
-    setRowError((prev) => ({ ...prev, [row.matching_key]: "" }));
+    setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     setRowMessage((prev) => ({ ...prev, [row.matching_key]: "" }));
     try {
       const res = await fetch("/api/cruce/exceptions", {
@@ -527,7 +612,7 @@ export default function CruceView() {
         }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Error al guardar");
+      if (!res.ok) throw errorDeRespuesta(res, json, "No se pudo guardar la corrección");
       setData((prev) => prev.map((r) => r.matching_key === row.matching_key
         ? { ...r, incp: edit.incp, correo_2: edit.correo_2 }
         : r));
@@ -540,11 +625,9 @@ export default function CruceView() {
       // Acción sobre UN pago → reproceso puntual (spec "Reproceso de un solo pago").
       fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
-      setRowError((prev) => ({
-        ...prev,
-        [row.matching_key]: err instanceof Error ? err.message : "Error inesperado",
-      }));
+      setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
+      guardandoRef.current = false;
       setSavingKey(null);
     }
   };
@@ -553,367 +636,269 @@ export default function CruceView() {
   const fmtMonto = (v: number | null) =>
     v != null ? new Intl.NumberFormat("es-CO", { style: "currency", currency: "COP", maximumFractionDigits: 0 }).format(v) : "—";
 
-  const PANEL = "bg-white rounded-2xl border border-black/[0.06] shadow-[0_1px_1px_rgba(0,0,0,0.03),0_8px_20px_-12px_rgba(0,0,0,0.15)]";
-  const INPUT = "border border-black/10 bg-gray-50/60 rounded-xl px-3 py-1.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors";
+  // ── Rediseño (lienzo «4 · Identificación», Ident-C) ─────────────────────────
+  // Las dos pestañas de antes son ahora carpetas de una bandeja: las excepciones
+  // por motivo arriba, «Todas las cruzadas» abajo. Lo de adentro no cambió.
+  const SVG = { fill: "none", stroke: "currentColor", strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+  const EQUIS = <svg width="12" height="12" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="M6 6l12 12M18 6 6 18" /></svg>;
+  const FLECHA = (gira: boolean) => <svg className={`flecha ${gira ? "gira" : ""}`} width="14" height="14" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="m6 9 6 6 6-6" /></svg>;
+
+  const carpeta = (valor: string, nombre: string, n: number | undefined) => (
+    <button key={valor} type="button" className={`carpeta ${bandeja === valor ? "on" : ""} ${n === 0 ? "cero" : ""}`} onClick={() => setBandeja(valor)} aria-current={bandeja === valor ? "true" : undefined}>
+      <span>{nombre}</span>
+      {n !== undefined && <span className="c">{n.toLocaleString("es-CO")}</span>}
+    </button>
+  );
+
+  const nomMedio = (v: string) => methods.find((m) => m.value === v)?.label ?? v;
+  const activos: { txt: string; quitar: () => void }[] = [];
+  if (paymentMethod) activos.push({ txt: `Medio de pago: ${nomMedio(paymentMethod)}`, quitar: () => { setPaymentMethod(""); setWompiTipo(""); setPage(1); } });
+  if (wompiTipo && paymentMethod === "WOMPI%") activos.push({ txt: `WOMPI: ${wompiTipo === "automatico" ? "automáticos" : "manuales"}`, quitar: () => { setWompiTipo(""); setPage(1); } });
+  if (payFrom || payTo) activos.push({ txt: `Pago ${payFrom ? `desde ${payFrom} ` : ""}${payTo ? `hasta ${payTo}` : ""}`, quitar: () => { setPayFrom(""); setPayTo(""); setPage(1); } });
+  if (regFrom || regTo) activos.push({ txt: `Ingreso ${regFrom ? `desde ${regFrom} ` : ""}${regTo ? `hasta ${regTo}` : ""}`, quitar: () => { setRegFrom(""); setRegTo(""); setPage(1); } });
+  if (sinCrucePreventiva) activos.push({ txt: "Sin cruce con Cartera", quitar: () => { setSinCrucePreventiva(false); setPage(1); } });
+  const limpiar = () => { setPaymentMethod(""); setPayFrom(""); setPayTo(""); setRegFrom(""); setRegTo(""); setSinCrucePreventiva(false); setWompiTipo(""); setPage(1); };
+
+  const desde = Math.max(1, Math.min(page - 2, Math.max(1, totalPages - 4)));
+  const paginas = Array.from({ length: Math.min(5, Math.max(totalPages, 1)) }, (_, i) => desde + i).filter((n) => n <= Math.max(totalPages, 1));
+
+  const descargar = (formato: "excel" | "csv") => {
+    dl.cerrar();
+    if (tab === "todas") { if (formato === "excel") downloadExcel(); else downloadCSV(); }
+    else excepcionesRef.current?.descargar(formato);
+  };
 
   return (
-    <div className="p-5 pb-8 space-y-4">
-      <div className={`${PANEL} animate-slide-down px-6 py-4 flex items-center justify-between flex-wrap gap-3`}>
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-lg font-semibold text-gray-900">Cruce de Cartera</h1>
-        </div>
-
-        <div className="flex items-center gap-3 flex-wrap">
-          <TriggerCruceButton onDone={handleTriggerDone} />
-          <SegmentedControl
-            value={tab}
-            onChange={(v) => setTab(v as "todas" | "excepciones")}
-            options={[
-              { value: "todas", label: "Todas" },
-              { value: "excepciones", label: "Excepciones" },
-            ]}
-          />
-        </div>
-      </div>
-
-      {tab === "excepciones" ? (
-        <CruceExcepcionesView ref={excepcionesRef} />
-      ) : (
-      <>
-      {reprocesoBadge}
-      <div className={`${PANEL} animate-fade-in [animation-delay:60ms] px-6 py-4 space-y-3`}>
-        <div className="flex gap-3 flex-wrap items-center">
-          <div className="relative w-80">
-            <svg className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z" />
-            </svg>
-            <input
-              type="text"
-              placeholder="Buscar por documento, código transacción, correo o VAL..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className={`w-full ${INPUT} rounded-full pl-9 pr-3.5`}
-            />
-          </div>
-          <select
-            value={paymentMethod}
-            onChange={(e) => {
-              setPaymentMethod(e.target.value);
-              if (e.target.value !== "WOMPI%") setWompiTipo("");
-              setPage(1);
-            }}
-            className={INPUT}
-          >
-            <option value="" className="text-gray-900">Todos los bancos</option>
-            {methods.map((m) => (
-              <option key={m.value} value={m.value} className="text-gray-900">{m.label}</option>
-            ))}
-          </select>
-          <select
-            value={wompiTipo}
-            onChange={(e) => { setWompiTipo(e.target.value); setPage(1); }}
-            disabled={paymentMethod !== "WOMPI%"}
-            className={`${INPUT} disabled:opacity-40 disabled:cursor-not-allowed`}
-          >
-            <option value="" className="text-gray-900">Todos (Wompi)</option>
-            <option value="automatico" className="text-gray-900">Automáticos</option>
-            <option value="manual" className="text-gray-900">Manuales</option>
-          </select>
-        </div>
-
-        <div className="flex gap-6 flex-wrap text-sm text-gray-600 items-center">
-          <div className="flex items-center gap-2">
-            <span className="font-medium">Fecha Pago</span>
-            <input type="date" value={payFrom} onChange={(e) => { setPayFrom(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-            <span>→</span>
-            <input type="date" value={payTo} onChange={(e) => { setPayTo(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="font-medium">Fecha de Ingreso</span>
-            <input type="date" value={regFrom} onChange={(e) => { setRegFrom(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-            <span>→</span>
-            <input type="date" value={regTo} onChange={(e) => { setRegTo(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={sinCrucePreventiva}
-              onChange={(e) => { setSinCrucePreventiva(e.target.checked); setPage(1); }}
-              className="rounded border-gray-300 text-brand-600 focus:ring-brand-500/50"
-            />
-            <span className="font-medium">Sin cruce con Cartera Preventiva</span>
-          </label>
-          {(search || paymentMethod || payFrom || payTo || regFrom || regTo || sinCrucePreventiva || wompiTipo) && (
-            <button
-              onClick={() => { setSearch(""); setPaymentMethod(""); setPayFrom(""); setPayTo(""); setRegFrom(""); setRegTo(""); setSinCrucePreventiva(false); setWompiTipo(""); setPage(1); }}
-              className="text-red-500 hover:text-red-700 text-xs underline"
-            >
-              Limpiar filtros
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="px-1 flex items-center justify-between gap-3">
-        <span className="text-sm text-gray-500">
-          {/* El contador cuenta PAGOS, que es lo que pagina. Cuando hay un pago
-              compartido la página trae más filas que pagos, y decirlo evita que se
-              lea como un error de la pantalla. */}
-          {loading
-            ? "Cargando..."
-            : `${total.toLocaleString("es-CO")} registros encontrados` +
-              (hayCompartidos
-                ? ` (${data.length.toLocaleString("es-CO")} renglones${totalPages > 1 ? " en esta página" : ""})`
-                : "")}
-        </span>
-
-        <div className="flex items-center gap-2">
-        <div ref={wompiDropdownRef} className="relative">
-          <button
-            onClick={() => setWompiDropdownOpen((o) => !o)}
-            disabled={loading}
-            className="flex items-center gap-1.5 bg-violet-600 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-violet-700 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-            </svg>
-            Reporte WOMPI del día
-            <svg className={`w-3 h-3 ml-0.5 transition-transform duration-200 ease-(--ease-spring) ${wompiDropdownOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </button>
-          {wompiDropdownOpen && (
-            <div className="animate-pop-in origin-top-right absolute right-0 mt-1.5 w-44 bg-white border border-black/[0.06] rounded-xl shadow-[0_8px_24px_-8px_rgba(0,0,0,0.2)] z-50 overflow-hidden py-1">
-              <button
-                onClick={() => downloadWompiReport("excel")}
-                className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-              >
-                Descargar Excel
-              </button>
-              <button
-                onClick={() => downloadWompiReport("csv")}
-                className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-              >
-                Descargar CSV
-              </button>
+    <div className="rd-ident">
+      <div className="wrap">
+        <div className="page">
+          <div className="head">
+            <div>
+              <h1>Identificación</h1>
+              <p className="lede">De quién es cada pago. Elige una bandeja a la izquierda.</p>
             </div>
-          )}
-        </div>
-
-        <div ref={dropdownRef} className="relative">
-          <button
-            onClick={() => setDropdownOpen((o) => !o)}
-            disabled={loading || total === 0}
-            className="flex items-center gap-1.5 bg-brand-600 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-brand-700 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-            Descargar
-            <svg className={`w-3 h-3 ml-0.5 transition-transform duration-200 ease-(--ease-spring) ${dropdownOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </button>
-          {dropdownOpen && (
-            <div className="animate-pop-in origin-top-right absolute right-0 mt-1.5 w-44 bg-white border border-black/[0.06] rounded-xl shadow-[0_8px_24px_-8px_rgba(0,0,0,0.2)] z-50 overflow-hidden py-1">
-              <button
-                onClick={downloadExcel}
-                className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-              >
-                Descargar Excel
-              </button>
-              <button
-                onClick={downloadCSV}
-                className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100"
-              >
-                Descargar CSV
-              </button>
+            <div className="acciones">
+              <TriggerCruceButton onDone={handleTriggerDone} onAviso={setAvisoCruce} />
+              <div className="dlw" ref={wompiDropdownRef}>
+                <button className="btn2" type="button" onClick={() => wompiDl.alternar()} aria-expanded={wompiDl.abierto} disabled={loading}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={1.9} {...SVG}><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" /><path d="M14 3v6h6M9 17v-3m3 3v-5m3 5v-2" /></svg>
+                  Reporte WOMPI del día
+                  {FLECHA(wompiDl.abierto && !wompiDl.cierra)}
+                </button>
+                {wompiDl.abierto && (
+                  <div className={`dlmenu ${wompiDl.cierra ? "cierra" : ""}`}>
+                    <button type="button" className="dlop" onClick={() => downloadWompiReport("excel")}>Excel (.xlsx)</button>
+                    <button type="button" className="dlop" onClick={() => downloadWompiReport("csv")}>CSV</button>
+                  </div>
+                )}
+              </div>
+              <div className="dlw" ref={dropdownRef}>
+                <button className="btn2" type="button" onClick={() => dl.alternar()} aria-expanded={dl.abierto} disabled={tab === "todas" && (loading || total === 0)}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={1.9} {...SVG}><path d="M12 4v12m0 0 4-4m-4 4-4-4" /><path d="M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" /></svg>
+                  Descargar
+                  {FLECHA(dl.abierto && !dl.cierra)}
+                </button>
+                {dl.abierto && (
+                  <div className={`dlmenu ${dl.cierra ? "cierra" : ""}`}>
+                    <button type="button" className="dlop" onClick={() => descargar("excel")}>Excel (.xlsx)</button>
+                    <button type="button" className="dlop" onClick={() => descargar("csv")}>CSV</button>
+                  </div>
+                )}
+              </div>
             </div>
-          )}
-        </div>
-        </div>
-      </div>
+          </div>
 
-      {fetchError && (
-        <div className="text-sm text-red-600 bg-red-50 border border-red-200/80 rounded-xl px-3.5 py-2">
-          {fetchError}
-        </div>
-      )}
+          <AvisoError aviso={avisoCruce} onCerrar={() => setAvisoCruce(null)} className="" />
 
-      <div className={`${PANEL} animate-fade-in [animation-delay:100ms] overflow-hidden`}>
-        <div ref={tableContainerRef} className="overflow-auto max-h-[65vh]">
-          <table className="w-full text-sm border-collapse">
-            <thead className="sticky top-0 z-10">
-              <tr className="bg-gray-50 text-gray-500 text-left border-b border-black/[0.06]">
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Documento</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 1</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 2</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Correo</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Medio de Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Programa</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Teléfono</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Matrícula</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">INCP</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Correo(2)</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Nombre</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Método de Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">CI</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Cruce</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Acciones</th>
-              </tr>
-            </thead>
-            <tbody key={page} className="divide-y divide-gray-100 animate-fade-in">
-              {loading && data.length === 0 ? (
-                Array.from({ length: 8 }).map((_, i) => (
-                  <tr key={i}>
-                    {Array.from({ length: 16 }).map((_, j) => (
-                      <td key={j} className="px-4 py-3">
-                        <div className="h-3 bg-gray-200 rounded animate-pulse" style={{ width: `${60 + (i * j * 7) % 40}%` }} />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              ) : data.length === 0 ? (
-                <tr>
-                  <td colSpan={16} className="text-center py-12 text-gray-400">No hay registros</td>
-                </tr>
+          <div className="zona">
+            <nav className="bandeja" aria-label="Bandejas">
+              <span className="bt">Por identificar</span>
+              {carpeta("exc:", "Todas las excepciones", conteos?.[""])}
+              {MOTIVOS_BANDEJA.map(([m, nombre]) => carpeta(`exc:${m}`, nombre, conteos?.[m]))}
+              {carpeta("exc:no_identificable", "No identificado", conteos?.no_identificable)}
+              <hr />
+              <span className="bt">Ya identificados</span>
+              {carpeta("todas", "Todas las cruzadas", tab === "todas" && !loading ? total : undefined)}
+            </nav>
+
+            <div className="derecha">
+              {tab === "excepciones" ? (
+                <CruceExcepcionesView ref={excepcionesRef} motivo={motivoExc} onRecargado={fetchConteos} />
               ) : (
-                data.map((row) => {
-                  const edit    = getEdit(row);
-                  const saving  = savingKey === row.matching_key;
-                  const changed = hasEdit(row);
-                  // Solo el renglón del pagador se puede editar: es el único que
-                  // corresponde a la fila de `cruce_cartera`. Guardar desde el
-                  // renglón de la otra persona escribiría SU inscripción en el INCP
-                  // del pago, que es justo lo que no hay que hacer.
-                  const editable = !row.compartido || row.principal;
-                  return (
-                  <tr key={row.renglon_id} className={`hover:bg-gray-50/70 transition-colors duration-100 align-top ${row.compartido ? "bg-indigo-50/40" : ""}`}>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">
-                      {fmt(row.identification)}
-                      {row.compartido && (
-                        <div className="mt-0.5 flex flex-col gap-0.5">
-                          {row.titular && <span className="text-[11px] text-gray-500">{row.titular}</span>}
-                          <span
-                            title="Este pago cubrió cuotas de dos personas. Se guarda una sola vez; acá se muestra repartido, y cada renglón lleva el monto que le tocó a cada una."
-                            className="bg-indigo-50 text-indigo-700 text-[11px] px-2 py-0.5 rounded-full whitespace-nowrap w-fit"
-                          >
-                            🔗 Pago compartido
-                          </span>
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.payment_date)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.transaction_code_1)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.transaction_code_2)}</td>
-                    <td className="px-4 py-2.5 text-gray-500 text-xs">{fmt(row.email)}</td>
-                    <td className="px-4 py-2.5">
-                      <span className="bg-brand-50 text-brand-700 text-xs px-2 py-0.5 rounded-full whitespace-nowrap">
-                        {fmt(row.payment_method)}
-                      </span>
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.program)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.phone)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.payment_amount)}</td>
-                    <td className="px-4 py-2.5">
-                      {editable ? (
-                        <input
-                          type="text"
-                          value={edit.incp}
-                          onChange={(e) => setEdit(row, "incp", e.target.value)}
-                          disabled={saving}
-                          title="INCP — corrígelo si el pago cruzó contra la inscripción equivocada"
-                          className="w-28 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                        />
-                      ) : (
-                        <span
-                          title="La inscripción que pagó esta persona. El INCP del pago se corrige en el renglón del pagador."
-                          className="text-gray-700 whitespace-nowrap"
-                        >
-                          {fmt(row.incp)}
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      {editable ? (
-                        <input
-                          type="text"
-                          value={edit.correo_2}
-                          onChange={(e) => setEdit(row, "correo_2", e.target.value)}
-                          disabled={saving}
-                          className="w-36 border border-gray-300 rounded-lg px-2 py-1 text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors disabled:bg-gray-100"
-                        />
-                      ) : (
-                        <span className="text-gray-700">{fmt(row.correo_2)}</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.nombre)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.metodo_de_pago)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.ci)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.cruce)}</td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex flex-col gap-1 min-w-[150px]">
-                        {changed && editable && (
-                          <button
-                            onClick={() => handleSaveCruce(row)}
-                            disabled={saving || isRecalculando(row.matching_key)}
-                            className="text-xs px-2.5 py-1.5 rounded-lg bg-brand-700 text-white hover:bg-brand-800 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50 disabled:active:scale-100"
-                          >
-                            {saving ? "Guardando..." : "Guardar corrección"}
-                          </button>
-                        )}
-                        {/* La píldora y los mensajes van por `matching_key`, así que
-                            en un pago compartido saldrían repetidos en los dos
-                            renglones: se pintan solo en el del pagador. */}
-                        {editable && marcaFila(row.matching_key)}
-                        {editable && rowMessage[row.matching_key] && (
-                          <span className="text-[11px] text-green-700">{rowMessage[row.matching_key]}</span>
-                        )}
-                        {editable && rowError[row.matching_key] && (
-                          <span className="text-[11px] text-red-600">{rowError[row.matching_key]}</span>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                <>
+                  <div className="sub">
+                    <h2>Todas las cruzadas</h2>
+                    <p>Pagos que ya tienen a quién se cruzó. Corrige el INCP o el Correo(2) si cruzó contra la inscripción equivocada.</p>
+                  </div>
+                  <div className="barra">
+                    <label className="buscar">
+                      <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                      <span className="sr">Buscar</span>
+                      <input type="search" placeholder="Documento, código, correo o VAL" value={search} onChange={(e) => setSearch(e.target.value)} />
+                    </label>
+                    <button className={`btn2 ${activos.length || panel.abierto ? "activo" : ""}`} type="button" onClick={() => panel.alternar()} aria-expanded={panel.abierto}>
+                      <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M4 6h16M7 12h10M10 18h4" /></svg>
+                      Filtros
+                      {activos.length > 0 && <span className="cuenta">{activos.length}</span>}
+                    </button>
+                  </div>
 
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between px-6 py-3 border-t border-black/[0.06] text-sm text-gray-600">
-            <span>Página {page} de {totalPages}</span>
-            <div className="flex gap-1">
-              <button onClick={() => handlePage(1)} disabled={page === 1}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">«</button>
-              <button onClick={() => handlePage(page - 1)} disabled={page === 1}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">‹</button>
-              {[...Array(Math.min(5, totalPages))].map((_, i) => {
-                const p = Math.max(1, Math.min(page - 2, totalPages - 4)) + i;
-                return (
-                  <button key={p} onClick={() => handlePage(p)}
-                    className={`min-w-7 h-7 px-2 rounded-full hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) ${p === page ? "bg-brand-600 text-white shadow-sm hover:bg-brand-600" : ""}`}>
-                    {p}
-                  </button>
-                );
-              })}
-              <button onClick={() => handlePage(page + 1)} disabled={page === totalPages}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">›</button>
-              <button onClick={() => handlePage(totalPages)} disabled={page === totalPages}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">»</button>
+                  {panel.abierto && (
+                    <div className={`fpanel ${panel.cierra ? "cierra" : ""}`}>
+                      <div className="fg">
+                        <span className="fl">Medio de pago</span>
+                        <div className="chipsF">
+                          <button type="button" className={`chip ${!paymentMethod ? "on" : ""}`} onClick={() => { setPaymentMethod(""); setWompiTipo(""); setPage(1); }}>Todos</button>
+                          {methods.map((m) => (
+                            <button key={m.value} type="button" className={`chip ${paymentMethod === m.value ? "on" : ""}`}
+                              onClick={() => { setPaymentMethod(m.value); if (m.value !== "WOMPI%") setWompiTipo(""); setPage(1); }}>{m.label}</button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="fg">
+                        <span className="fl">WOMPI</span>
+                        <div className="chipsF">
+                          {([["", "Todos"], ["automatico", "Automáticos"], ["manual", "Manuales"]] as [string, string][]).map(([v, n]) => (
+                            <button key={n} type="button" className={`chip ${wompiTipo === v ? "on" : ""}`} disabled={paymentMethod !== "WOMPI%"}
+                              title={paymentMethod !== "WOMPI%" ? "Elige WOMPI como medio de pago" : undefined}
+                              onClick={() => { setWompiTipo(v); setPage(1); }}>{n}</button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="fg">
+                        <span className="fl">Fecha de pago</span>
+                        <div className="rango">
+                          <label>Desde <input type="date" value={payFrom} onChange={(e) => { setPayFrom(e.target.value); setPage(1); }} /></label>
+                          <label>hasta <input type="date" value={payTo} onChange={(e) => { setPayTo(e.target.value); setPage(1); }} /></label>
+                        </div>
+                      </div>
+                      <div className="fg">
+                        <span className="fl">Fecha de ingreso</span>
+                        <div className="rango">
+                          <label>Desde <input type="date" value={regFrom} onChange={(e) => { setRegFrom(e.target.value); setPage(1); }} /></label>
+                          <label>hasta <input type="date" value={regTo} onChange={(e) => { setRegTo(e.target.value); setPage(1); }} /></label>
+                        </div>
+                        <label className="unico">
+                          <input type="checkbox" checked={sinCrucePreventiva} onChange={(e) => { setSinCrucePreventiva(e.target.checked); setPage(1); }} />
+                          Sin cruce con Cartera
+                        </label>
+                      </div>
+                      <div className="fpie">
+                        {activos.length > 0 && <button className="limpiar" type="button" onClick={limpiar}>Limpiar filtros</button>}
+                        <button className="btnP" type="button" onClick={() => panel.alternar()}>Ver {total.toLocaleString("es-CO")} pagos</button>
+                      </div>
+                    </div>
+                  )}
+                  {!panel.abierto && activos.length > 0 && (
+                    <div className="activos">
+                      {activos.map((a) => (
+                        <button key={a.txt} type="button" className="act" onClick={a.quitar} aria-label={`Quitar ${a.txt}`}>{a.txt}{EQUIS}</button>
+                      ))}
+                      <button className="limpiar" type="button" onClick={limpiar}>Limpiar filtros</button>
+                    </div>
+                  )}
+
+                  {reprocesoBadge}
+                  <AvisoError aviso={fetchError} onCerrar={() => setFetchError(null)} className="" />
+                  {fetchNota && <p className="aviso-n">{fetchNota}</p>}
+
+                  <div className="tabla" ref={tableContainerRef}>
+                    <div className="tr grupo"><span className="g1">Lo que dice el pago</span><span className="g2">A quién se cruzó</span></div>
+                    <div className="tr th">
+                      <span>Documento</span><span>Fecha pago</span><span>Código 1</span><span>Código 2</span><span>Correo</span><span>Medio</span><span>Programa</span><span>Teléfono</span><span>Matrícula</span><span>INCP</span><span>Correo(2)</span><span>Nombre</span><span>Método</span><span>CI</span><span>Cruce</span><span>Estado</span><span className="acc">Acciones</span>
+                    </div>
+                    <div className="cuerpo" key={page}>
+                      {loading && data.length === 0 && Array.from({ length: 8 }).map((_, i) => (
+                        <div key={i} className="tr cargando">{Array.from({ length: 16 }).map((_, j) => <span key={j} />)}<span className="acc" /></div>
+                      ))}
+                      {data.map((row) => {
+                        const edit    = getEdit(row);
+                        const saving  = savingKey === row.matching_key;
+                        const changed = hasEdit(row);
+                        // Solo el renglón del pagador se puede editar: es el único que
+                        // corresponde a la fila de `cruce_cartera` (Invariantes 6.1).
+                        const editable = !row.compartido || row.principal;
+                        return (
+                          <div key={row.renglon_id} className="tr fila">
+                            <span className="docc">
+                              <span className="mono" style={{ fontWeight: 500 }}>{fmt(row.identification)}</span>
+                              {row.compartido && row.titular && <span className="titular">{row.titular}</span>}
+                              {row.compartido && (
+                                <span className="compartido" title="Este pago cubrió cuotas de dos personas. Se guarda una sola vez; acá se muestra repartido, y cada renglón lleva el monto que le tocó a cada una.">Pago compartido</span>
+                              )}
+                            </span>
+                            <span className="num">{fmt(row.payment_date)}</span>
+                            <span className="mono"><span className="trunc" title={row.transaction_code_1 ?? ""}>{fmt(row.transaction_code_1)}</span></span>
+                            <span className="mono"><span className="trunc" title={row.transaction_code_2 ?? ""}>{fmt(row.transaction_code_2)}</span></span>
+                            <span><span className="trunc" title={row.email ?? ""}>{fmt(row.email)}</span></span>
+                            <span><span className="trunc" title={row.payment_method ?? ""}>{fmt(row.payment_method)}</span></span>
+                            <span className="mono"><span className="trunc" title={row.program ?? ""}>{fmt(row.program)}</span></span>
+                            <span className="num">{fmt(row.phone)}</span>
+                            <span className="num">{fmtMonto(row.payment_amount)}</span>
+                            <span>
+                              {editable ? (
+                                <input className="inp" aria-label="INCP" value={edit.incp} disabled={saving} onChange={(e) => setEdit(row, "incp", e.target.value)} title="INCP — corrígelo si el pago cruzó contra la inscripción equivocada" />
+                              ) : (
+                                <span className="mono" title="La inscripción que pagó esta persona. El INCP del pago se corrige en el renglón del pagador.">{fmt(row.incp)}</span>
+                              )}
+                            </span>
+                            <span>
+                              {editable ? (
+                                <input className="inp" aria-label="Correo(2)" value={edit.correo_2} disabled={saving} onChange={(e) => setEdit(row, "correo_2", e.target.value)} />
+                              ) : (
+                                <span className="mono">{fmt(row.correo_2)}</span>
+                              )}
+                            </span>
+                            <span><span className="trunc" title={row.nombre ?? ""}>{fmt(row.nombre)}</span></span>
+                            <span>{fmt(row.metodo_de_pago)}</span>
+                            <span className="mono">{fmt(row.ci)}</span>
+                            <span><span className="trunc" title={row.cruce ?? ""}>{fmt(row.cruce)}</span></span>
+                            <span className="excc">
+                              <span className={`mot ${isRecalculando(row.matching_key) ? "rec" : "ok"}`}><i />{isRecalculando(row.matching_key) ? "Recalculando" : "Cruzado"}</span>
+                              {editable && rowMessage[row.matching_key] && <span className="rowmsg">{rowMessage[row.matching_key]}</span>}
+                              {editable && marcaFila(row.matching_key)}
+                              {editable && (
+                                <AvisoError aviso={rowError[row.matching_key]} onCerrar={() => setRowError((prev) => ({ ...prev, [row.matching_key]: null }))} compacto />
+                              )}
+                            </span>
+                            <span className="acc">
+                              {changed && editable && (
+                                <button className="resolver" type="button" onClick={() => handleSaveCruce(row)}
+                                  disabled={savingKey !== null || isRecalculando(row.matching_key)}
+                                  title={savingKey !== null && !saving ? "Espera a que termine el otro guardado" : "Guardar la corrección de INCP / Correo(2)"}>
+                                  {saving ? "Guardando…" : "Guardar"}
+                                </button>
+                              )}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      {!loading && data.length === 0 && <p className="vacio">Ningún pago coincide con lo que buscas.</p>}
+                    </div>
+                  </div>
+
+                  <div className="pie2">
+                    <span className="num">
+                      <b>{total.toLocaleString("es-CO")}</b> pagos encontrados
+                      {/* El contador cuenta PAGOS, que es lo que pagina. Con un pago
+                          compartido la página trae más renglones que pagos. */}
+                      {hayCompartidos && ` (${data.length.toLocaleString("es-CO")} renglones${totalPages > 1 ? " en esta página" : ""})`}
+                      {" "}· página {page} de {Math.max(totalPages, 1)}
+                    </span>
+                    <div className="pager" role="group" aria-label="Páginas">
+                      <button type="button" onClick={() => handlePage(1)} disabled={page === 1} aria-label="Primera página">«</button>
+                      <button type="button" onClick={() => handlePage(page - 1)} disabled={page === 1} aria-label="Página anterior">‹</button>
+                      {paginas.map((n) => <button key={n} type="button" className={n === page ? "on" : ""} onClick={() => handlePage(n)}>{n}</button>)}
+                      <button type="button" onClick={() => handlePage(page + 1)} disabled={page >= totalPages} aria-label="Página siguiente">›</button>
+                      <button type="button" onClick={() => handlePage(totalPages)} disabled={page >= totalPages} aria-label="Última página">»</button>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </div>
-        )}
+        </div>
       </div>
-      </>
-      )}
     </div>
   );
 }

@@ -3,6 +3,11 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import * as XLSX from "xlsx";
 import { useSessionState } from "@/lib/useSessionState";
+import { useAbreCierra } from "@/lib/useAbreCierra";
+import { avisoUsuario } from "@/lib/aviso";
+import AvisoError from "@/components/AvisoError";
+import Desplegable from "@/components/Desplegable";
+import "@/styles/rediseno/historico.css";
 
 // Las mismas columnas de Cartera Preventiva; la vista unida agrega carga_id,
 // fecha_archivo, fecha_referencia y cruce_externo.
@@ -75,7 +80,7 @@ export default function HistoricoCarterasView() {
   const [page, setPage]             = useState(1);
   const [loading, setLoading]       = useState(false);
   const [fetchError, setFetchError] = useState("");
-  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const dl = useAbreCierra(300);
   const [search, setSearch]         = useSessionState("historico_carteras.search", "");
   const [estado, setEstado]         = useSessionState("historico_carteras.estado", "todas");
   const [cruceFrom, setCruceFrom]   = useSessionState("historico_carteras.cruceFrom", "");
@@ -145,13 +150,11 @@ export default function HistoricoCarterasView() {
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setDropdownOpen(false);
-      }
+      if (dl.abierto && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) dl.cerrar();
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [dl]);
 
   const totalPages = Math.ceil(total / PAGE_SIZE);
   const handlePage = (p: number) => { setPage(p); fetchData(p); };
@@ -172,7 +175,7 @@ export default function HistoricoCarterasView() {
     : "todas";
 
   const descargar = async (formato: "xlsx" | "csv") => {
-    setDropdownOpen(false);
+    dl.cerrar();
     setLoading(true);
     setFetchError("");
     try {
@@ -269,222 +272,128 @@ export default function HistoricoCarterasView() {
 
   const hayFiltros = search || estado !== "todas" || cruceFrom || cruceTo || incluirExterno;
 
-  const PANEL = "bg-white rounded-2xl border border-black/[0.06] shadow-[0_1px_1px_rgba(0,0,0,0.03),0_8px_20px_-12px_rgba(0,0,0,0.15)]";
-  const INPUT = "border border-black/10 bg-gray-50/60 rounded-xl px-3 py-1.5 text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-brand-500/50 focus:border-brand-400 transition-colors";
+  // ── Rediseño (lienzo «8 · Histórico Carteras»): el mismo orden de producción, con
+  // los colores nuevos, el desplegable propio y la Fecha Cruce resaltada.
+  const SVG = { fill: "none", stroke: "currentColor", strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+  const desde = Math.max(1, Math.min(page - 2, Math.max(1, totalPages - 4)));
+  const paginas = Array.from({ length: Math.min(5, Math.max(totalPages, 1)) }, (_, i) => desde + i).filter((n) => n <= Math.max(totalPages, 1));
 
   return (
-    <div className="p-5 pb-8 space-y-4">
-      <div className={`${PANEL} animate-slide-down px-6 py-4 flex items-center justify-between flex-wrap gap-3`}>
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-lg font-semibold text-gray-900">Histórico Carteras</h1>
-          <span className="text-xs text-gray-500 bg-gray-100 px-2.5 py-1 rounded-full font-medium">
-            Solo lectura — todas las carteras, solo las cuotas ya cruzadas
-          </span>
-        </div>
-      </div>
-
-      <div className={`${PANEL} animate-fade-in [animation-delay:60ms] px-6 py-4 space-y-3`}>
-        <div className="flex gap-3 flex-wrap items-center">
-          <div className="relative w-80">
-            <svg className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-4.35-4.35M17 11A6 6 0 1 1 5 11a6 6 0 0 1 12 0z" />
-            </svg>
-            <input
-              type="text"
-              placeholder="Buscar por cliente, documento, inscripción, código o llave..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className={`w-full ${INPUT} rounded-full pl-9 pr-3.5`}
-            />
-          </div>
-
-          <select
-            value={estado}
-            onChange={(e) => { setEstado(e.target.value); setPage(1); }}
-            className={INPUT}
-          >
-            {/* Sin "Pendiente": ninguna fila sin pago entra a esta sección, así que
-                elegirlo daría siempre cero y se leería como que la pantalla está rota. */}
-            <option value="todas" className="text-gray-900">Todos los estados</option>
-            <option value="resuelta" className="text-gray-900">Resuelta</option>
-            <option value="cerrada" className="text-gray-900">Cerrada</option>
-          </select>
-        </div>
-
-        <div className="flex gap-6 flex-wrap text-sm text-gray-600 items-center">
-          <div className="flex items-center gap-2">
-            <span className="font-medium">Día del Cruce</span>
-            <input type="date" value={cruceFrom} onChange={(e) => { setCruceFrom(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-            <span>→</span>
-            <input type="date" value={cruceTo} onChange={(e) => { setCruceTo(e.target.value); setPage(1); }}
-              className={`${INPUT} py-1`} />
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={incluirExterno}
-              onChange={(e) => { setIncluirExterno(e.target.checked); setPage(1); }}
-              className="w-4 h-4 rounded border-black/20 text-brand-600 focus:ring-brand-500/50 cursor-pointer"
-            />
-            <span className="font-medium">Cruce por fuera del sistema</span>
-            <span className="text-xs text-gray-400">cuotas cuyo pago registró el proceso manual, sin día de cruce</span>
-          </label>
-          {hayFiltros && (
-            <button
-              onClick={() => { setSearch(""); setEstado("todas"); setCruceFrom(""); setCruceTo(""); setIncluirExterno(false); setPage(1); }}
-              className="text-red-500 hover:text-red-700 text-xs underline"
-            >
-              Limpiar filtros
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="px-1 flex items-center justify-between gap-3">
-        <span className="text-sm text-gray-500">
-          {loading ? "Cargando..." : `${total.toLocaleString("es-CO")} registros encontrados`}
-        </span>
-
-        <div ref={dropdownRef} className="relative">
-          <button
-            onClick={() => setDropdownOpen((o) => !o)}
-            disabled={loading || total === 0}
-            className="flex items-center gap-1.5 bg-brand-600 text-white text-sm px-3.5 py-1.5 rounded-full shadow-sm hover:bg-brand-700 hover:brightness-105 active:scale-95 transition-all duration-200 ease-(--ease-spring) disabled:opacity-50"
-          >
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-            </svg>
-            Descargar
-            <svg className={`w-3 h-3 ml-0.5 transition-transform duration-200 ease-(--ease-spring) ${dropdownOpen ? "rotate-180" : ""}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </button>
-          {dropdownOpen && (
-            <div className="animate-pop-in origin-top-right absolute right-0 mt-1.5 w-44 bg-white border border-black/[0.06] rounded-xl shadow-[0_8px_24px_-8px_rgba(0,0,0,0.2)] z-50 overflow-hidden py-1">
-              <button onClick={() => descargar("xlsx")} className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100">
-                Descargar Excel
-              </button>
-              <button onClick={() => descargar("csv")} className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 transition-colors duration-100">
-                Descargar CSV
-              </button>
+    <div className="rd-hist">
+      <div className="wrap">
+        <div className="page">
+          <div className="head">
+            <div className="htit">
+              <h1>Histórico Carteras</h1>
+              <span className="lectura">Solo lectura — todas las carteras, solo las cuotas ya cruzadas</span>
             </div>
-          )}
-        </div>
-      </div>
+          </div>
 
-      {fetchError && (
-        <div className="text-sm text-red-600 bg-red-50 border border-red-200/80 rounded-xl px-3.5 py-2">
-          {fetchError}
-        </div>
-      )}
-
-      <div className={`${PANEL} animate-fade-in [animation-delay:100ms] overflow-hidden`}>
-        <div className="overflow-auto max-h-[65vh]">
-          <table className="w-full text-sm border-collapse">
-            <thead className="sticky top-0 z-10">
-              <tr className="bg-gray-50 text-gray-500 text-left border-b border-black/[0.06]">
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Llave</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Cartera</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Sistema Financiero</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Inscrip.</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Cliente</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Moneda</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Vencimiento</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Valor Cuota</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Valor a Cobrar</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Programa</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Fecha Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap bg-brand-50/60 text-brand-700">Fecha Cruce</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Medio de Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Valor Pago</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 1</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Código Trans. 2</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Correo Electrónico</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Notificación</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Diferencia</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Documento</th>
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Estado</th>
-              </tr>
-            </thead>
-            <tbody key={`${page}-${incluirExterno}-${estado}-${cruceFrom}-${cruceTo}`} className="divide-y divide-gray-100 animate-fade-in">
-              {loading && data.length === 0 ? (
-                Array.from({ length: 8 }).map((_, i) => (
-                  <tr key={i}>
-                    {Array.from({ length: COLUMNAS }).map((_, j) => (
-                      <td key={j} className="px-4 py-3">
-                        <div className="h-3 bg-gray-200 rounded animate-pulse" style={{ width: `${60 + (i * j * 7) % 40}%` }} />
-                      </td>
-                    ))}
-                  </tr>
-                ))
-              ) : data.length === 0 ? (
-                <tr>
-                  <td colSpan={COLUMNAS} className="text-center py-12 text-gray-400">
-                    No hay cuotas con los filtros aplicados
-                  </td>
-                </tr>
-              ) : (
-                data.map((row) => (
-                  <tr key={row.id} className="hover:bg-gray-50/70 transition-colors duration-100 align-top">
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.llave)}</td>
-                    <td className="px-4 py-2.5 text-gray-500 text-xs whitespace-nowrap">{nombreDeCartera(row.carga_id)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.sistema_financiero)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.inscrip)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.cliente)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.moneda)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.fecha_vencimiento)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.valor_cuota)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.pago)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.valor_a_cobrar)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.programa)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.fecha_pago)}</td>
-                    <td className="px-4 py-2.5 text-gray-800 whitespace-nowrap bg-brand-50/40 font-medium">
-                      {row.cruce_externo
-                        ? <span className="text-[11px] font-normal text-gray-500 bg-gray-100 px-2 py-0.5 rounded-full">Por fuera del sistema</span>
-                        : fmt(row.fecha_cruce)}
-                    </td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.medio_pago)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.valor_pago)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.codigo_transaccion_1)}</td>
-                    <td className="px-4 py-2.5 text-gray-700">{fmt(row.codigo_transaccion_2)}</td>
-                    <td className="px-4 py-2.5 text-gray-500 text-xs">{fmt(row.correo_elec)}</td>
-                    <td className="px-4 py-2.5 text-gray-600 text-xs max-w-[220px]">{fmt(row.notificacion)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmtMonto(row.diferencia)}</td>
-                    <td className="px-4 py-2.5 text-gray-700 whitespace-nowrap">{fmt(row.cruce_access)}</td>
-                    <td className="px-4 py-2.5 text-gray-600 whitespace-nowrap">{estadoTexto(row)}</td>
-                  </tr>
-                ))
+          <div className="panelF">
+            <div className="pfila">
+              <label className="buscar">
+                <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+                <span className="sr">Buscar</span>
+                <input type="search" placeholder="Buscar por cliente, documento, inscripción, código o llave…" value={search} onChange={(e) => setSearch(e.target.value)} />
+              </label>
+              <div className="sel">
+                {/* Sin "Pendiente": ninguna fila sin pago entra a esta sección, así que
+                    elegirlo daría siempre cero y se leería como que la pantalla está rota. */}
+                <Desplegable etiqueta="Estado" valor={estado} onCambio={(v) => { setEstado(v); setPage(1); }}
+                  opciones={[{ valor: "todas", nombre: "Todos los estados" }, { valor: "resuelta", nombre: "Resuelta" }, { valor: "cerrada", nombre: "Cerrada" }]} />
+              </div>
+              <div className="rango">
+                <span className="fl">Día del Cruce</span>
+                <input type="date" aria-label="Día del cruce desde" value={cruceFrom} onChange={(e) => { setCruceFrom(e.target.value); setPage(1); }} />
+                <span>a</span>
+                <input type="date" aria-label="Día del cruce hasta" value={cruceTo} onChange={(e) => { setCruceTo(e.target.value); setPage(1); }} />
+              </div>
+              <button type="button" className={`caja ${incluirExterno ? "on" : ""}`} role="checkbox" aria-checked={incluirExterno}
+                onClick={() => { setIncluirExterno(!incluirExterno); setPage(1); }}>
+                <span className="box"><svg width="12" height="12" viewBox="0 0 24 24" strokeWidth={3} {...SVG}><path d="M20 6 9 17l-5-5" /></svg></span>
+                <span><b>Cruce por fuera del sistema</b><small>cuotas cuyo pago registró el proceso manual, sin día de cruce</small></span>
+              </button>
+              {hayFiltros && (
+                <button className="limpiar" type="button" onClick={() => { setSearch(""); setEstado("todas"); setCruceFrom(""); setCruceTo(""); setIncluirExterno(false); setPage(1); }}>
+                  Limpiar filtros
+                </button>
               )}
-            </tbody>
-          </table>
-        </div>
-
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between px-6 py-3 border-t border-black/[0.06] text-sm text-gray-600">
-            <span>Página {page} de {totalPages}</span>
-            <div className="flex gap-1">
-              <button onClick={() => handlePage(1)} disabled={page === 1}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">«</button>
-              <button onClick={() => handlePage(page - 1)} disabled={page === 1}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">‹</button>
-              {[...Array(Math.min(5, totalPages))].map((_, i) => {
-                const p = Math.max(1, Math.min(page - 2, totalPages - 4)) + i;
-                return (
-                  <button key={p} onClick={() => handlePage(p)}
-                    className={`min-w-7 h-7 px-2 rounded-full hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring) ${p === page ? "bg-brand-600 text-white shadow-sm hover:bg-brand-600" : ""}`}>
-                    {p}
-                  </button>
-                );
-              })}
-              <button onClick={() => handlePage(page + 1)} disabled={page === totalPages}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">›</button>
-              <button onClick={() => handlePage(totalPages)} disabled={page === totalPages}
-                className="w-7 h-7 flex items-center justify-center rounded-full disabled:opacity-40 hover:bg-gray-100 active:scale-95 transition-all duration-200 ease-(--ease-spring)">»</button>
+            </div>
+            <div className="pfila pie3">
+              <span className="num">{loading ? "Cargando…" : `${total.toLocaleString("es-CO")} registros encontrados`}</span>
+              <div className="dlw" ref={dropdownRef}>
+                <button className={`btn2 ${dl.abierto ? "activo" : ""}`} type="button" onClick={() => dl.alternar()} aria-expanded={dl.abierto} disabled={loading || total === 0}>
+                  <svg width="16" height="16" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="M12 4v12m0 0 4-4m-4 4-4-4" /><path d="M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1" /></svg>
+                  Descargar
+                  <svg className={`flecha ${dl.abierto && !dl.cierra ? "gira" : ""}`} width="14" height="14" viewBox="0 0 24 24" strokeWidth={2} {...SVG}><path d="m6 9 6 6 6-6" /></svg>
+                </button>
+                {dl.abierto && (
+                  <div className={`dlmenu ${dl.cierra ? "cierra" : ""}`}>
+                    <button type="button" className="dlop" onClick={() => descargar("xlsx")}>Descargar Excel</button>
+                    <button type="button" className="dlop" onClick={() => descargar("csv")}>Descargar CSV</button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        )}
+
+          {fetchError && <AvisoError aviso={avisoUsuario(fetchError)} onCerrar={() => setFetchError("")} className="" />}
+
+          <div className="tcard">
+            <div className="tabla">
+              <div className="th2 th">
+                <span>Llave</span><span>Cartera</span><span>Sistema Financiero</span><span>Inscrip.</span><span>Cliente</span><span>Moneda</span><span>Fecha Vencimiento</span><span className="r">Valor Cuota</span><span className="r">Pago</span><span className="r">Valor a Cobrar</span><span>Programa</span><span>Fecha Pago</span><span className="fc">Fecha Cruce</span><span>Medio de Pago</span><span className="r">Valor Pago</span><span>Código Trans. 1</span><span>Código Trans. 2</span><span>Correo Electrónico</span><span>Notificación</span><span className="r">Diferencia</span><span>Documento</span><span>Estado</span>
+              </div>
+              <div className="cuerpo" key={`${page}-${incluirExterno}-${estado}-${cruceFrom}-${cruceTo}`}>
+                {loading && data.length === 0 && Array.from({ length: 8 }).map((_, i) => (
+                  <div key={i} className="th2 cargando">{Array.from({ length: COLUMNAS }).map((_, j) => <span key={j} />)}</div>
+                ))}
+                {data.map((row) => {
+                  const viva = row.carga_id === CARTERA_VIVA;
+                  return (
+                    <div key={row.id} className="th2 fila">
+                      <span className="mono fuerte">{fmt(row.llave)}</span>
+                      <span><span className={`cart ${viva ? "viva" : ""}`}>{nombreDeCartera(row.carga_id)}</span></span>
+                      <span className="mono">{fmt(row.sistema_financiero)}</span>
+                      <span className="num">{fmt(row.inscrip)}</span>
+                      <span className="fuerte trunc" title={row.cliente ?? ""}>{fmt(row.cliente)}</span>
+                      <span>{fmt(row.moneda)}</span>
+                      <span className="num">{fmt(row.fecha_vencimiento)}</span>
+                      <span className="r num">{fmtMonto(row.valor_cuota)}</span>
+                      <span className="r num">{fmt(row.pago)}</span>
+                      <span className="r num fuerte">{fmtMonto(row.valor_a_cobrar)}</span>
+                      <span className="mono trunc" title={row.programa ?? ""}>{fmt(row.programa)}</span>
+                      <span className="num">{fmt(row.fecha_pago)}</span>
+                      <span className="fc num">{row.cruce_externo ? <span className="bdg">Por fuera del sistema</span> : <b>{fmt(row.fecha_cruce)}</b>}</span>
+                      <span className="trunc" title={row.medio_pago ?? ""}>{fmt(row.medio_pago)}</span>
+                      <span className="r num">{fmtMonto(row.valor_pago)}</span>
+                      <span className="mono trunc" title={row.codigo_transaccion_1 ?? ""}>{fmt(row.codigo_transaccion_1)}</span>
+                      <span className="mono trunc" title={row.codigo_transaccion_2 ?? ""}>{fmt(row.codigo_transaccion_2)}</span>
+                      <span className="trunc" title={row.correo_elec ?? ""}>{fmt(row.correo_elec)}</span>
+                      {/* Texto plano, sin colores: el histórico describe cómo se veía la
+                          cuota el día que se archivó, no invita a ninguna acción. */}
+                      <span className="trunc" title={row.notificacion ?? ""}>{fmt(row.notificacion)}</span>
+                      <span className="r num">{fmtMonto(row.diferencia)}</span>
+                      <span className="mono fuerte">{fmt(row.cruce_access)}</span>
+                      <span><span className="bdg">{estadoTexto(row)}</span></span>
+                    </div>
+                  );
+                })}
+                {!loading && data.length === 0 && <p className="vacio">No hay cuotas con los filtros aplicados.</p>}
+              </div>
+            </div>
+            <div className="tpie">
+              <span className="num">Página {page} de {Math.max(totalPages, 1)}</span>
+              <div className="pager" role="group" aria-label="Páginas">
+                <button type="button" onClick={() => handlePage(1)} disabled={page === 1} aria-label="Primera página">«</button>
+                <button type="button" onClick={() => handlePage(page - 1)} disabled={page === 1} aria-label="Página anterior">‹</button>
+                {paginas.map((n) => <button key={n} type="button" className={n === page ? "on" : ""} onClick={() => handlePage(n)}>{n}</button>)}
+                <button type="button" onClick={() => handlePage(page + 1)} disabled={page >= totalPages} aria-label="Página siguiente">›</button>
+                <button type="button" onClick={() => handlePage(totalPages)} disabled={page >= totalPages} aria-label="Última página">»</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

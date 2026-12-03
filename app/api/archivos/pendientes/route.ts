@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeDeposito } from "@/lib/errores";
 import { createAdminClient } from "@/lib/supabase/server";
 import { BUCKET, ENTRADA, FUENTES, esFuenteValida, loteDeNombre, nombreSinLote } from "@/lib/fuentes";
 
@@ -135,7 +136,7 @@ export async function DELETE(req: NextRequest) {
     const supabase = createAdminClient();
     const { error } = await supabase.storage.from(BUCKET).remove([ruta]);
     if (error) {
-      return NextResponse.json({ error: error.message }, { status: 502 });
+      return errorDeDeposito("El archivo sigue en la bandeja.", { ruta: "/api/archivos/pendientes", user, datos: { ruta } }, error.message);
     }
 
     logAudit({
@@ -146,6 +147,6 @@ export async function DELETE(req: NextRequest) {
 
     return NextResponse.json({ ok: true });
   } catch {
-    return NextResponse.json({ error: "No se pudo contactar el depósito." }, { status: 502 });
+    return errorDeDeposito("El archivo sigue en la bandeja.", { ruta: "/api/archivos/pendientes", user, datos: { ruta } });
   }
 }

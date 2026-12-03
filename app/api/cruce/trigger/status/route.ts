@@ -15,7 +15,8 @@ export async function GET(req: NextRequest) {
     const json = await res.json().catch(() => null);
 
     if (!res.ok) {
-      return NextResponse.json({ error: json?.error || "No se pudo obtener el estado" }, { status: res.status });
+      // Sin anotar en audit_logs: se pregunta cada 4 s y la pantalla tolera tropiezos.
+      return NextResponse.json({ error: json?.error || "No se pudo obtener el estado" }, { status: 502 });
     }
 
     return NextResponse.json(json);

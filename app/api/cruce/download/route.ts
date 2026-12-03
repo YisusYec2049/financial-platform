@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase } from "@/lib/errores";
 import { sanitizeSearch } from "@/lib/search";
 import { fetchRenglonesCompartidos, expandirRenglones, matchingKeysPorPersona, orMatchingKeys } from "@/lib/pagoCompartido";
 
@@ -30,7 +31,7 @@ export async function GET(req: NextRequest) {
   let orPorPersona = "";
   if (search) {
     const { keys, error: keysError } = await matchingKeysPorPersona(supabase, search);
-    if (keysError) return NextResponse.json({ error: keysError }, { status: 500 });
+    if (keysError) return errorDeBase({ message: keysError }, { ruta: "/api/cruce/download", user, lectura: true });
     const fragmento = orMatchingKeys(keys);
     if (fragmento) orPorPersona = `,${fragmento}`;
   }
@@ -82,7 +83,7 @@ export async function GET(req: NextRequest) {
     }
 
     const { data, error } = await query;
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+    if (error) return errorDeBase(error, { ruta: "/api/cruce/download", user, lectura: true });
     if (!data || data.length === 0) break;
 
     allData = allData.concat(data);
@@ -109,7 +110,7 @@ export async function GET(req: NextRequest) {
     payment_amount: r.payment_amount as number | null,
   }));
   const { renglones, error: renglonesError } = await fetchRenglonesCompartidos(supabase, pagos);
-  if (renglonesError) return NextResponse.json({ error: renglonesError }, { status: 500 });
+  if (renglonesError) return errorDeBase({ message: renglonesError }, { ruta: "/api/cruce/download", user, lectura: true });
   const expandidas = expandirRenglones(deduped, renglones);
 
   await logAudit({

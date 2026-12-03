@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { fetchMotivos, huellaMotivo, normalizarMotivo } from "@/lib/apartados";
 
 const TIPOS_MARCABLES = ["matricula", "cesantias", "otros"] as const;
@@ -17,12 +18,12 @@ export async function POST(req: NextRequest) {
   const nota         = typeof body?.nota === "string" ? body.nota.trim().slice(0, 500) : null;
 
   if (!matchingKey || !tipo || !TIPOS_MARCABLES.includes(tipo as (typeof TIPOS_MARCABLES)[number])) {
-    return NextResponse.json({ error: "matching_key y tipo (matricula|cesantias|otros) son requeridos" }, { status: 400 });
+    return rechazo("Falta el pago o la categoría", { ruta: "/api/transactions/mark", user }, { status: 400, hacer: "Recarga la página y vuelve a intentarlo." });
   }
   // Regla #1 (Spec Auto Cartera): "Otros" siempre necesita un motivo, a
   // diferencia de matrícula/cesantías que no lo piden.
   if (tipo === "otros" && !nota) {
-    return NextResponse.json({ error: "El motivo es requerido para apartar como \"Otros\"" }, { status: 400 });
+    return rechazo("Falta el motivo", { ruta: "/api/transactions/mark", user, datos: { matching_key: matchingKey } }, { status: 400, hacer: "Elige un motivo de la lista o crea uno nuevo." });
   }
 
   const supabase = createAdminClient();
@@ -39,10 +40,10 @@ export async function POST(req: NextRequest) {
   if (tipo === "otros") {
     motivo = normalizarMotivo(nota as string).slice(0, 60);
     if (!motivo) {
-      return NextResponse.json({ error: "El motivo es requerido para apartar como \"Otros\"" }, { status: 400 });
+      return rechazo("Falta el motivo", { ruta: "/api/transactions/mark", user, datos: { matching_key: matchingKey } }, { status: 400, hacer: "Elige un motivo de la lista o crea uno nuevo." });
     }
     const { motivos, catalogoDisponible, error: errMotivos } = await fetchMotivos(supabase);
-    if (errMotivos) return NextResponse.json({ error: errMotivos }, { status: 500 });
+    if (errMotivos) return errorDeBase({ message: errMotivos }, { ruta: "/api/transactions/mark", user, datos: { matching_key: matchingKey } });
 
     // Si ya existe uno con la misma huella, manda el nombre que ya está escrito
     // en los demás pagos: así "certificado." no abre una segunda categoría.
@@ -66,8 +67,8 @@ export async function POST(req: NextRequest) {
     .eq("matching_key", matchingKey)
     .maybeSingle();
 
-  if (txError) return NextResponse.json({ error: txError.message }, { status: 500 });
-  if (!tx) return NextResponse.json({ error: "Transacción no encontrada" }, { status: 404 });
+  if (txError) return errorDeBase(txError, { ruta: "/api/transactions/mark", user, datos: { matching_key: matchingKey } });
+  if (!tx) return rechazo("Ese pago ya no está en el consolidado", { ruta: "/api/transactions/mark", user, datos: { matching_key: matchingKey } }, { status: 404, hacer: "Recarga la página: pudo cambiar con la última corrida." });
 
   const today = new Date().toISOString().slice(0, 10);
 
@@ -93,7 +94,7 @@ export async function POST(req: NextRequest) {
       nota: tipo === "otros" ? motivo : nota,
     }, { onConflict: "matching_key" });
 
-  if (upsertError) return NextResponse.json({ error: upsertError.message }, { status: 500 });
+  if (upsertError) return errorDeBase(upsertError, { ruta: "/api/transactions/mark", user, datos: { matching_key: matchingKey, tipo } });
 
   // Aprendizaje de cesantías (§2.2): a futuro, cualquier transacción con esta
   // misma descripción exacta se marca sola. No falla la marca si esto falla.

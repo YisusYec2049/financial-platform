@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // El toggle "es la última cuota" (spec Sobrantes-Excedentes §1) es el único
@@ -10,7 +11,7 @@ import { logAudit } from "@/lib/audit";
 // que el pipeline los aplica. Tabla chica (solo filas tocadas a mano), un
 // solo select sin paginar alcanza.
 export async function GET(req: NextRequest) {
-  const { response } = await requireAuth(req);
+  const { user, response } = await requireAuth(req);
   if (response) return response;
 
   const supabase = createAdminClient();
@@ -19,7 +20,7 @@ export async function GET(req: NextRequest) {
     .select("llave")
     .eq("es_ultima_cuota", true);
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "cartera-preventiva/overrides", user });
 
   return NextResponse.json({ llaves: (data || []).map((r) => r.llave as string) });
 }
@@ -36,7 +37,7 @@ export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => null);
   const llave = body?.llave as string | undefined;
   if (!llave) {
-    return NextResponse.json({ error: "llave es requerida" }, { status: 400 });
+    return rechazo("llave es requerida", { ruta: "cartera-preventiva/overrides", user }, { status: 400 });
   }
 
   const update: Record<string, unknown> = { llave };
@@ -64,14 +65,14 @@ export async function POST(req: NextRequest) {
   // esta app: si las dos escriben, la próxima corrida pisa lo de la pantalla.
   if (typeof body?.pago_manual === "number") {
     if (!Number.isFinite(body.pago_manual) || body.pago_manual < 0) {
-      return NextResponse.json({ error: "El abono no puede ser negativo" }, { status: 400 });
+      return rechazo("El abono no puede ser negativo", { ruta: "cartera-preventiva/overrides", user }, { status: 400 });
     }
     update.pago_manual = body.pago_manual;
   } else if (body?.pago_manual === null)                update.pago_manual = null;
   if (typeof body?.es_ultima_cuota === "boolean")       update.es_ultima_cuota = body.es_ultima_cuota;
 
   if (Object.keys(update).length === 1) {
-    return NextResponse.json({ error: "No hay campos para actualizar" }, { status: 400 });
+    return rechazo("No hay campos para actualizar", { ruta: "cartera-preventiva/overrides", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -79,7 +80,7 @@ export async function POST(req: NextRequest) {
     .from("cartera_preventiva_overrides")
     .upsert(update, { onConflict: "llave" });
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "cartera-preventiva/overrides", user });
 
   logAudit({
     user_email: user.email ?? "unknown",

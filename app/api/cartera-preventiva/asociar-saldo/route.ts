@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 import { fetchCerradasManual, ERROR_CERRADA_POR_CARTERA } from "@/lib/cerradasManual";
 
@@ -29,7 +30,7 @@ export async function POST(req: NextRequest) {
   const monto   = Number(body?.monto);
 
   if (!Number.isFinite(saldoId) || !llave || !Number.isFinite(monto) || monto <= 0) {
-    return NextResponse.json({ error: "saldo_id, llave y monto (> 0) son requeridos" }, { status: 400 });
+    return rechazo("saldo_id, llave y monto (> 0) son requeridos", { ruta: "cartera-preventiva/asociar-saldo", user }, { status: 400 });
   }
 
   const supabase = createAdminClient();
@@ -41,9 +42,9 @@ export async function POST(req: NextRequest) {
   // revertirla no es una opción. La señal es el override, no la fila: entre el
   // clic del cierre y el final del reproceso la cuota todavía se ve pendiente.
   const { cerradas, error: cerrError } = await fetchCerradasManual(supabase, [llave]);
-  if (cerrError) return NextResponse.json({ error: cerrError }, { status: 500 });
+  if (cerrError) return errorDeBase({ message: cerrError }, { ruta: "cartera-preventiva/asociar-saldo", user });
   if (cerradas.has(llave)) {
-    return NextResponse.json({ error: ERROR_CERRADA_POR_CARTERA }, { status: 409 });
+    return rechazo(ERROR_CERRADA_POR_CARTERA, { ruta: "cartera-preventiva/asociar-saldo", user }, { hacer: "Reábrela desde su cajón antes de asociarle plata." });
   }
 
   // Validar, vincular y descontar: o pasan las tres o no pasa ninguna. Las
@@ -64,7 +65,7 @@ export async function POST(req: NextRequest) {
       filters: { saldo_id: saldoId, llave, monto, view: "asociar_saldo", error: error.message },
       result_count: 0,
     });
-    return NextResponse.json({ error: error.message }, { status: 400 });
+    return errorDeBase(error, { ruta: "cartera-preventiva/asociar-saldo", user });
   }
 
   logAudit({

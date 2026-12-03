@@ -3,17 +3,16 @@
 import Sidebar from "@/components/Sidebar";
 import { SidebarProvider } from "@/components/SidebarContext";
 import { usePathname } from "next/navigation";
+import "@/styles/rediseno/shell.css";
 
-export default function DashboardShell({ children }: { children: React.ReactNode }) {
+export default function DashboardShell({ children, recogida = false }: { children: React.ReactNode; recogida?: boolean }) {
   const pathname = usePathname();
 
   return (
-    <SidebarProvider>
-      <div className="flex min-h-screen">
+    <SidebarProvider recogida={recogida}>
+      <div className="rd-shell">
         <Sidebar />
-        <main className="flex-1 min-w-0 min-h-screen bg-[#f2f2f4]">
-          <div key={pathname} className="animate-fade-in">{children}</div>
-        </main>
+        <main key={pathname} className="cont">{children}</main>
       </div>
     </SidebarProvider>
   );

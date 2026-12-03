@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase, rechazo } from "@/lib/errores";
 
 // "Identificar": devuelve al trabajo un pago que alguien cerró a mano como
 // `no_identificable`. Es la única vía de vuelta desde la pantalla — el pipeline
@@ -16,7 +17,7 @@ export async function POST(req: NextRequest) {
   const matchingKey = body?.matching_key as string | undefined;
 
   if (!matchingKey) {
-    return NextResponse.json({ error: "matching_key es requerido" }, { status: 400 });
+    return rechazo("Falta el pago", { ruta: "/api/cruce/exceptions/reabrir", user }, { status: 400, hacer: "Recarga la página y vuelve a intentarlo." });
   }
 
   const supabase = createAdminClient();
@@ -41,7 +42,7 @@ export async function POST(req: NextRequest) {
       filters: { matching_key: matchingKey, error: error.message },
       result_count: 0,
     });
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return errorDeBase(error, { ruta: "/api/cruce/exceptions/reabrir", user, datos: { matching_key: matchingKey } });
   }
 
   // El `.eq("estado_cruce", …)` del update evita reabrir una fila que ya volvió al
@@ -53,10 +54,7 @@ export async function POST(req: NextRequest) {
       filters: { matching_key: matchingKey, error: "no estaba en no_identificable" },
       result_count: 0,
     });
-    return NextResponse.json(
-      { error: "Este pago ya no está marcado como no identificado. Recarga la vista." },
-      { status: 409 }
-    );
+    return rechazo("Este pago ya no está marcado como no identificado", { ruta: "/api/cruce/exceptions/reabrir", user, datos: { matching_key: matchingKey } }, { hacer: "Recarga la vista: alguien ya lo devolvió al trabajo." });
   }
 
   // Acción propia en la bitácora: hoy queda rastro de quién cerró el pago (el

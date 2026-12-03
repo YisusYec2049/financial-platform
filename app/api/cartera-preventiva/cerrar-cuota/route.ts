@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
+import { errorDeBase, rechazo } from "@/lib/errores";
 import { logAudit } from "@/lib/audit";
 
 // Cierre de UNA cuota: copia el valor_pago identificado al campo `pago`, que es
@@ -21,7 +22,7 @@ export async function POST(req: NextRequest) {
 
   const body  = await req.json().catch(() => ({}));
   const llave = typeof body?.llave === "string" ? body.llave : "";
-  if (!llave) return NextResponse.json({ error: "llave requerida" }, { status: 400 });
+  if (!llave) return rechazo("llave requerida", { ruta: "cartera-preventiva/cerrar-cuota", user }, { status: 400 });
 
   const supabase = createAdminClient();
   const { data: f, error } = await supabase
@@ -29,13 +30,13 @@ export async function POST(req: NextRequest) {
     .select("llave,pago,pago_confirmado,valor_cuota,valor_pago")
     .eq("llave", llave)
     .maybeSingle();
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-  if (!f)    return NextResponse.json({ error: "Cuota no encontrada" }, { status: 404 });
+  if (error) return errorDeBase(error, { ruta: "cartera-preventiva/cerrar-cuota", user });
+  if (!f)    return rechazo("Cuota no encontrada", { ruta: "cartera-preventiva/cerrar-cuota", user }, { status: 404 });
 
   // Nada que copiar (sin pago identificado) → no se puede cerrar así. Para esas
   // cuotas está el cierre manual "Marcar pagada por Cartera" (overrides).
   if (f.valor_pago === null) {
-    return NextResponse.json({ error: "La cuota no tiene un pago identificado para cerrar" }, { status: 400 });
+    return rechazo("La cuota no tiene un pago identificado para cerrar", { ruta: "cartera-preventiva/cerrar-cuota", user }, { status: 400 });
   }
   // Ya cerrada → idempotente, darle dos veces no hace daño.
   if (num(f.pago_confirmado) === num(f.valor_pago)) {
@@ -72,7 +73,7 @@ export async function POST(req: NextRequest) {
       pago_confirmado: valorPago,
     })
     .eq("llave", llave);
-  if (updErr) return NextResponse.json({ error: updErr.message }, { status: 500 });
+  if (updErr) return errorDeBase(updErr, { ruta: "cartera-preventiva/cerrar-cuota", user });
 
   await logAudit({ user_email: user.email ?? "unknown", action: "cerrar_cuota", filters: { llave }, result_count: 1 });
   return NextResponse.json({ ok: true });

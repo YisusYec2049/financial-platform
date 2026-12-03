@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase, rechazo } from "@/lib/errores";
 
 export async function POST(req: NextRequest) {
   const { user, response } = await requireAuth(req);
@@ -12,7 +13,7 @@ export async function POST(req: NextRequest) {
   const idInscripcionExcluido = typeof body?.id_inscripcion_excluido === "string" ? body.id_inscripcion_excluido.slice(0, 100) : "";
 
   if (!identification || !idInscripcionExcluido) {
-    return NextResponse.json({ error: "identification e id_inscripcion_excluido son requeridos" }, { status: 400 });
+    return rechazo("Falta el documento o el número a descartar", { ruta: "/api/cruce/exceptions/discard-incp", user }, { status: 400, hacer: "Recarga la página y vuelve a intentarlo." });
   }
 
   const supabase = createAdminClient();
@@ -23,7 +24,7 @@ export async function POST(req: NextRequest) {
       { onConflict: "identification,id_inscripcion_excluido", ignoreDuplicates: true }
     );
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "/api/cruce/exceptions/discard-incp", user, datos: { identification, id_inscripcion_excluido: idInscripcionExcluido } });
 
   logAudit({
     user_email: user!.email ?? "unknown",

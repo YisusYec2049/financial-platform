@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { errorDeBase } from "@/lib/errores";
 import { sanitizeSearch } from "@/lib/search";
 import { fetchRenglonesCompartidos, expandirRenglones, matchingKeysPorPersona, orMatchingKeys } from "@/lib/pagoCompartido";
 
@@ -39,7 +40,7 @@ export async function GET(req: NextRequest) {
     // el del pagador y nada más, así que esas llaves se resuelven aparte y se
     // suman al mismo `.or()`.
     const { keys, error: keysError } = await matchingKeysPorPersona(supabase, search);
-    if (keysError) return NextResponse.json({ error: keysError }, { status: 500 });
+    if (keysError) return errorDeBase({ message: keysError }, { ruta: "/api/cruce", user, lectura: true });
     const porPersona = orMatchingKeys(keys);
     query = query.or(
       `identification.ilike.%${search}%,transaction_code_1.ilike.%${search}%,email.ilike.%${search}%,matching_key.ilike.%${search}%`
@@ -87,7 +88,7 @@ export async function GET(req: NextRequest) {
 
   const { data, error, count } = await query;
 
-  if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+  if (error) return errorDeBase(error, { ruta: "/api/cruce", user, lectura: true });
 
   // Se pagina POR PAGO y se expande después, nunca al revés: la cantidad de
   // renglones no se sabe sin resolver el reparto de cada pago, y una paginación que
@@ -100,7 +101,7 @@ export async function GET(req: NextRequest) {
     payment_amount: r.payment_amount as number | null,
   }));
   const { renglones, error: renglonesError } = await fetchRenglonesCompartidos(supabase, pagos);
-  if (renglonesError) return NextResponse.json({ error: renglonesError }, { status: 500 });
+  if (renglonesError) return errorDeBase({ message: renglonesError }, { ruta: "/api/cruce", user, lectura: true });
   const expandidas = expandirRenglones(data ?? [], renglones);
 
   logAudit({

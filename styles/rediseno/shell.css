@@ -1,0 +1,41 @@
+/* Marco C del lienzo (barra lateral fija, plegable). Medidas de Cargar-A.dc.html. */
+.rd-shell{background:#fff;color:#172554;font-family:var(--font-geist-sans),Geist,ui-sans-serif,system-ui,sans-serif;font-size:15px;line-height:1.5;-webkit-font-smoothing:antialiased;min-height:100vh;display:flex}
+.rd-shell *{box-sizing:border-box}
+.rd-shell .lado{flex:none;width:248px;display:flex;flex-direction:column;gap:28px;padding:24px 14px;border-right:1px solid #dbeafe;position:sticky;top:0;height:100vh;align-self:flex-start;overflow-y:auto;overflow-x:hidden;transition:width .55s cubic-bezier(.22,.8,.24,1);animation:rd-shell-rise .6s cubic-bezier(.22,.8,.24,1) backwards;background:#fff;z-index:20}
+.rd-shell .marca{display:flex;align-items:center;gap:10px;color:#172554;text-decoration:none;padding:4px;min-width:0}
+.rd-shell .marca i{flex:none;width:36px;height:36px;border-radius:11px;background:#eff6ff;border:1px solid #dbeafe;color:#1d4ed8;display:grid;place-items:center;transition:background .5s cubic-bezier(.22,.8,.24,1),border-color .5s,color .5s,transform .6s cubic-bezier(.22,.8,.24,1)}
+.rd-shell .marca:hover i{background:#1d4ed8;border-color:#1d4ed8;color:#fff;transform:rotate(-6deg)}
+.rd-shell .marca .mt{display:block;font-size:15px;font-weight:600;letter-spacing:-.015em;white-space:nowrap;overflow:hidden;transition:opacity .4s}
+.rd-shell .menu{display:flex;flex-direction:column;gap:18px}
+.rd-shell .menu .eti{font-size:11.5px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:#3a5fae;padding:0 12px 6px;white-space:nowrap;transition:opacity .4s}
+.rd-shell .menu ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+.rd-shell .menu a{position:relative;display:flex;align-items:center;gap:12px;min-height:42px;padding:8px 12px;border-radius:12px;color:#3a5fae;text-decoration:none;font-size:14.5px;white-space:nowrap;transition:background .5s cubic-bezier(.22,.8,.24,1),color .5s,opacity .5s,filter .5s}
+.rd-shell .menu a svg{flex:none;color:#4468b8;transition:color .5s,transform .6s cubic-bezier(.22,.8,.24,1)}
+.rd-shell .menu a:hover{background:#f5f9ff;color:#172554}
+.rd-shell .menu a:hover svg{color:#1d4ed8;transform:scale(1.08)}
+.rd-shell .menu a.on{background:#eff6ff;color:#172554;font-weight:500}
+.rd-shell .menu a.on svg{color:#1d4ed8}
+.rd-shell .menu a.on::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;background:#1d4ed8}
+.rd-shell .menu:has(a:hover) a:not(:hover):not(.on){opacity:.5;filter:saturate(.6)}
+.rd-shell .plegar{margin-top:auto;margin-bottom:-14px;display:flex;align-items:center;gap:12px;width:100%;min-height:40px;padding:8px 12px;border:0;border-radius:12px;background:transparent;color:#4468b8;font:inherit;font-size:13.5px;text-align:left;cursor:pointer;white-space:nowrap;transition:background .4s,color .4s}
+.rd-shell .plegar svg{flex:none;transition:transform .55s cubic-bezier(.22,.8,.24,1)}
+.rd-shell .plegar:hover{background:#f5f9ff;color:#1d4ed8}
+.rd-shell .lado .pie{padding:14px 6px 0;border-top:1px solid #eff6ff;display:flex;align-items:center;gap:10px;font-size:13px;color:#3a5fae}
+.rd-shell .lado .pie button{border:0;background:none;padding:0;font:inherit;text-align:left;color:#1d4ed8;font-weight:500;cursor:pointer}
+.rd-shell .lado .pie button:hover{text-decoration:underline}
+.rd-shell .av{flex:none;width:32px;height:32px;border-radius:50%;background:#eff6ff;border:1px solid #dbeafe;color:#1d4ed8;font-weight:600;font-size:13px;display:grid;place-items:center;text-transform:uppercase}
+.rd-shell .quien{display:flex;flex-direction:column;min-width:0;line-height:1.35;transition:opacity .4s}
+.rd-shell .quien span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rd-shell .lado.min{width:76px}
+.rd-shell .lado.min .mt,.rd-shell .lado.min .quien{opacity:0;width:0;overflow:hidden}
+.rd-shell .lado.min .pie{justify-content:center;padding-inline:0}
+.rd-shell .lado.min .menu .eti{opacity:0;height:0;padding:0;overflow:hidden}
+.rd-shell .lado.min .menu a,.rd-shell .lado.min .plegar{font-size:0;justify-content:center;gap:0;padding:8px}
+.rd-shell .lado.min .plegar svg{transform:rotate(180deg)}
+.rd-shell .lado :focus-visible{outline:2px solid #1d4ed8;outline-offset:2px}
+/* 🔴 Solo opacidad: un transform aquí vuelve a crear bloque contenedor para los
+   `fixed` de adentro (Invariantes 6.10), que era el defecto del shell viejo. */
+.rd-shell .cont{flex:1;min-width:0;animation:rd-shell-aparece .45s cubic-bezier(.22,.8,.24,1) backwards}
+@keyframes rd-shell-rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes rd-shell-aparece{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.rd-shell *,.rd-shell *::before,.rd-shell *::after{animation:none!important;transition:none!important}}

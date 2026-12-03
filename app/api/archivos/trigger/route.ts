@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { logAudit } from "@/lib/audit";
+import { responderAviso } from "@/lib/errores";
 
 /**
  * ⚠️ **La URL va escrita a mano, como las otras 8.** No está en una variable de
@@ -34,10 +35,16 @@ export async function POST(req: NextRequest) {
     const json = await res.json().catch(() => null);
 
     if (!res.ok) {
-      return NextResponse.json(
-        { error: json?.error || "No se pudo iniciar el procesamiento" },
-        { status: res.status }
-      );
+      const token = res.status === 401 || res.status === 403;
+      return responderAviso({
+        origen: "servidor",
+        titulo: token ? "El servidor rechazó la orden de procesar" : "El servidor no pudo arrancar el procesamiento",
+        que: "No se procesó nada. Los archivos siguen en la bandeja.",
+        hacer: token
+          ? "Avisa con el código: es una llave de acceso del servidor, no algo que puedas arreglar desde aquí."
+          : "Espera un minuto y vuelve a apretar «Procesar archivos». Si vuelve a pasar, avisa con el código.",
+        guardado: false,
+      }, 502, { ruta: "/api/archivos/trigger", user, datos: { status_vps: res.status } }, { message: json?.error ?? null });
     }
 
     logAudit({
@@ -46,10 +53,13 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json(json ?? { success: true });
-  } catch {
-    return NextResponse.json(
-      { error: "No se pudo contactar el servicio de procesamiento" },
-      { status: 502 }
-    );
+  } catch (e) {
+    return responderAviso({
+      origen: "servidor",
+      titulo: "El servidor no recibió la orden de procesar",
+      que: "No se procesó nada. Los archivos siguen en la bandeja.",
+      hacer: "Espera un minuto y vuelve a apretar «Procesar archivos». Si vuelve a pasar, avisa con el código.",
+      guardado: false,
+    }, 502, { ruta: "/api/archivos/trigger", user }, { message: e instanceof Error ? e.message : String(e) });
   }
 }
