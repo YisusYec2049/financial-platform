@@ -11,6 +11,8 @@ import { avisoDe, avisoUsuario, errorDeRespuesta, type Aviso } from "@/lib/aviso
 import { etiquetaCategoria } from "@/lib/apartados";
 import "@/styles/rediseno/consolidado.css";
 
+type TipoApartado = "matricula" | "cesantias" | "otros";
+
 type Transaction = {
   id: string;
   registration_date: string;
@@ -338,13 +340,15 @@ export default function TransactionsView() {
   };
   const terminar = () => { enCursoRef.current = false; setRowSaving(null); };
 
-  const handleMarcar = async (row: Transaction, tipo: "matricula" | "cesantias" | "otros") => {
-    const nota = tipo === "otros" ? (otrosNota[row.matching_key] ?? "").trim() : undefined;
+  // `opts` viene de la cola: el motivo y el "pago único" se leen al encolar, no al
+  // mandar (para entonces la persona pudo haber cambiado las casillas de la fila).
+  const handleMarcar = async (row: Transaction, tipo: TipoApartado, opts?: { enLote?: boolean; nota?: string; unico?: boolean }) => {
+    const nota = tipo === "otros" ? (opts?.nota ?? otrosNota[row.matching_key] ?? "").trim() : undefined;
     if (tipo === "otros" && !nota) {
       setRowError((prev) => ({ ...prev, [row.matching_key]: avisoUsuario("Falta el motivo", "Elige uno de la lista o crea uno nuevo.") }));
       return;
     }
-    if (ocupado || !empezar(row.matching_key)) return;
+    if ((!opts?.enLote && ocupado) || !empezar(row.matching_key)) return;
     setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     setRowMessage((prev) => ({ ...prev, [row.matching_key]: "" }));
     try {
@@ -354,7 +358,7 @@ export default function TransactionsView() {
         body: JSON.stringify({
           matching_key: row.matching_key,
           tipo,
-          es_pago_unico: tipo === "matricula" ? !!pagoUnicoChecked[row.matching_key] : undefined,
+          es_pago_unico: tipo === "matricula" ? (opts?.unico ?? !!pagoUnicoChecked[row.matching_key]) : undefined,
           nota,
         }),
       });
@@ -372,7 +376,7 @@ export default function TransactionsView() {
         cargarMotivos();
       }
       // Acción sobre UN pago → reproceso puntual (spec "Reproceso de un solo pago").
-      fireTrigger(row.matching_key, { matchingKey: row.matching_key });
+      if (!opts?.enLote) fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
       setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
@@ -380,8 +384,8 @@ export default function TransactionsView() {
     }
   };
 
-  const handleDesmarcar = async (row: Transaction) => {
-    if (ocupado || !empezar(row.matching_key)) return;
+  const handleDesmarcar = async (row: Transaction, opts?: { enLote?: boolean }) => {
+    if ((!opts?.enLote && ocupado) || !empezar(row.matching_key)) return;
     setRowError((prev) => ({ ...prev, [row.matching_key]: null }));
     try {
       const wasCesantias = row.categoria === "cesantias";
@@ -394,7 +398,7 @@ export default function TransactionsView() {
         setRemovePatternOffer((prev) => ({ ...prev, [row.matching_key]: row.transaction_code_1 }));
       }
       // Acción sobre UN pago → reproceso puntual.
-      fireTrigger(row.matching_key, { matchingKey: row.matching_key });
+      if (!opts?.enLote) fireTrigger(row.matching_key, { matchingKey: row.matching_key });
     } catch (err) {
       setRowError((prev) => ({ ...prev, [row.matching_key]: avisoDe(err) }));
     } finally {
@@ -493,20 +497,49 @@ export default function TransactionsView() {
   // 🔵 Documento y correo NO se bloquean mientras algo guarda o recalcula: lo que se
   // corrige en ese rato queda EN ESPERA —se ve en la casilla, no se guarda— y al
   // terminar se manda todo junto, con UN solo recálculo (pedido del 2/12/2026, el
-  // mismo de Cartera). Apartar/desmarcar sí se bloquean: sacan el pago del proceso.
+  // mismo de Cartera). Desde el 4/12 apartar y desmarcar también hacen cola (pedido
+  // del área: no esperar a que termine una matrícula para apartar la siguiente).
+  // 🔴 Nada sale mientras algo corre, y la cola se manda de a UNO (`await`): así
+  // ningún cambio pisa al anterior. La cola vive en el navegador: recargar la pierde
+  // (por eso el aviso de `beforeunload`).
   // ⚠️ Con un solo pago el recálculo sigue siendo puntual; con varios va SIN
   // matchingKey (la cadena completa): el modo puntual reprocesa un solo pago.
-  type CambioEnEspera = { tipo: "doc" | "correo"; matchingKey: string; valor: string };
+  // Apartar y desmarcar comparten llave (`ap:<mk>`): el último clic sobre un pago manda.
+  type CambioEnEspera = {
+    tipo: "doc" | "correo" | "apartar" | "desmarcar";
+    matchingKey: string;
+    valor: string;
+    row: Transaction;
+    apartado?: { tipo: TipoApartado; nota?: string; unico?: boolean };
+  };
   const [enEspera, setEnEspera] = useState<Record<string, CambioEnEspera>>({});
   const loteRef = useRef(false);
-  const guardarOEsperar = (cambio: CambioEnEspera, row: Transaction) => {
-    if (ocupado) {
-      setEnEspera((prev) => ({ ...prev, [`${cambio.tipo}:${cambio.matchingKey}`]: cambio }));
-      return;
-    }
+  const llaveEspera = (c: CambioEnEspera) => `${c.tipo === "apartar" || c.tipo === "desmarcar" ? "ap" : c.tipo}:${c.matchingKey}`;
+  const encolar = (c: CambioEnEspera) => setEnEspera((prev) => ({ ...prev, [llaveEspera(c)]: c }));
+  const guardarOEsperar = (cambio: Omit<CambioEnEspera, "row">, row: Transaction) => {
+    if (ocupado || loteRef.current) { encolar({ ...cambio, row }); return; }
     if (cambio.tipo === "doc") handleSaveDocumento(row);
     else handleSaveCorreo(row);
   };
+  const apartarOEsperar = (row: Transaction, tipo: TipoApartado) => {
+    const mk = row.matching_key;
+    const nota = tipo === "otros" ? (otrosNota[mk] ?? "").trim() : undefined;
+    if (tipo === "otros" && !nota) {
+      setRowError((prev) => ({ ...prev, [mk]: avisoUsuario("Falta el motivo", "Elige uno de la lista o crea uno nuevo.") }));
+      return;
+    }
+    if (!(ocupado || loteRef.current)) { handleMarcar(row, tipo); return; }
+    const unico = tipo === "matricula" ? !!pagoUnicoChecked[mk] : undefined;
+    encolar({ tipo: "apartar", matchingKey: mk, valor: etiquetaCategoria(tipo, nota ?? null), row, apartado: { tipo, nota, unico } });
+    setRowError((prev) => ({ ...prev, [mk]: null }));
+    setOtrosPanelOpen((prev) => ({ ...prev, [mk]: false }));
+    setMenuApartar((m) => (m === mk ? null : m));
+  };
+  const desmarcarOEsperar = (row: Transaction) => {
+    if (!(ocupado || loteRef.current)) { handleDesmarcar(row); return; }
+    encolar({ tipo: "desmarcar", matchingKey: row.matching_key, valor: "Desmarcar", row });
+  };
+  const quitarDeEspera = (llave: string) => setEnEspera((prev) => { const n = { ...prev }; delete n[llave]; return n; });
   const nEnEspera = Object.keys(enEspera).length;
   useEffect(() => {
     if (reprocesando || rowSaving !== null || loteRef.current || nEnEspera === 0) return;
@@ -516,10 +549,12 @@ export default function TransactionsView() {
       setEnEspera({});
       for (const c of cambios) {
         // La fila RECIÉN leída: el recálculo que se esperaba pudo haberla cambiado.
-        const row = data.find((r) => r.matching_key === c.matchingKey);
-        if (!row) continue;
+        // Si ya no está en la página (un filtro la sacó), la copia de cuando se encoló.
+        const row = data.find((r) => r.matching_key === c.matchingKey) ?? c.row;
         if (c.tipo === "doc") await handleSaveDocumento(row, { enLote: true, valor: c.valor });
-        else await handleSaveCorreo(row, { enLote: true, valor: c.valor });
+        else if (c.tipo === "correo") await handleSaveCorreo(row, { enLote: true, valor: c.valor });
+        else if (c.tipo === "apartar" && c.apartado) await handleMarcar(row, c.apartado.tipo, { enLote: true, nota: c.apartado.nota, unico: c.apartado.unico });
+        else if (c.tipo === "desmarcar") await handleDesmarcar(row, { enLote: true });
       }
       loteRef.current = false;
       const llaves = [...new Set(cambios.map((c) => c.matchingKey))];
@@ -715,8 +750,8 @@ export default function TransactionsView() {
               <span className="t">
                 {rowSaving !== null ? "Guardando… " : ocupado ? "Recalculando… " : ""}
                 {nEnEspera > 0
-                  ? `${nEnEspera === 1 ? "1 corrección en espera" : `${nEnEspera} correcciones en espera`}: se guardan solas, juntas, cuando termine.`
-                  : "Apartar y desmarcar se habilitan al terminar; lo que corrijas de documento o correo queda en espera."}
+                  ? `${nEnEspera === 1 ? "1 cambio en cola" : `${nEnEspera} cambios en cola`}: se mandan solos, uno detrás de otro, cuando termine.`
+                  : "Lo que apartes o corrijas mientras tanto queda en cola y se manda solo al terminar."}
               </span>
               {nEnEspera > 0 && <button type="button" className="limpiar" onClick={() => setEnEspera({})}>Descartar</button>}
             </div>
@@ -814,7 +849,7 @@ export default function TransactionsView() {
                                 </button>
                               )}
                             </span>
-                            <span className="mono trunc" title={row.program ?? ""}>{fmt(row.program)}</span>
+                            <span className="mono prog">{fmt(row.program)}</span>
                             <span className="num">{fmt(row.phone)}</span>
                             <span className="r">
                               <span className="valor num">{fmtMonto(row.payment_amount)}</span>
@@ -823,12 +858,16 @@ export default function TransactionsView() {
                             <span className="trunc" title={row.payment_method ?? ""}>{fmt(row.payment_method)}</span>
                             <span><span className={`cat ${isNormal ? "" : "ap"}`}><i />{etiquetaCategoria(row.categoria, row.motivo)}</span></span>
                             <span className="acc">
-                              {isNormal ? (
-                                <button className="apartar" type="button" onClick={() => alternarMenu(mk)} disabled={ocupado} title={ocupado ? "Espera a que termine lo que está corriendo" : undefined} aria-expanded={menuAbierto}>
+                              {enEspera[`ap:${mk}`] ? (
+                                <button className="espC" type="button" onClick={() => quitarDeEspera(`ap:${mk}`)} title="Se manda solo cuando termine lo que está corriendo. Clic para sacarlo de la cola">
+                                  En cola · {enEspera[`ap:${mk}`].valor}{EQUIS}
+                                </button>
+                              ) : isNormal ? (
+                                <button className="apartar" type="button" onClick={() => alternarMenu(mk)} title={ocupado ? "Lo que elijas queda en cola y se manda solo al terminar" : undefined} aria-expanded={menuAbierto}>
                                   Apartar<svg className={`flecha ${menuAbierto && !menuCierra ? "gira" : ""}`} width="12" height="12" viewBox="0 0 24 24" strokeWidth={2.2} {...SVG}><path d="m6 9 6 6 6-6" /></svg>
                                 </button>
                               ) : manual ? (
-                                <button className="apartar" type="button" onClick={() => handleDesmarcar(row)} disabled={ocupado} title={ocupado ? "Espera a que termine lo que está corriendo" : undefined}>
+                                <button className="apartar" type="button" onClick={() => desmarcarOEsperar(row)} disabled={saving} title={ocupado ? "Queda en cola y se manda solo al terminar" : undefined}>
                                   {saving ? "Guardando…" : "Desmarcar"}
                                 </button>
                               ) : (
@@ -841,12 +880,12 @@ export default function TransactionsView() {
                             <div className={`menuA ${menuCierra ? "cierra" : ""}`}>
                               <div className="mfila">
                                 <b>Apartar como</b>
-                                <button type="button" className="chip" disabled={ocupado} onClick={() => handleMarcar(row, "matricula")}>Matrícula</button>
+                                <button type="button" className="chip" disabled={saving} onClick={() => apartarOEsperar(row, "matricula")}>Matrícula</button>
                                 <label className="unico" title="Matrícula pagada en un solo pago">
                                   <input type="checkbox" checked={!!pagoUnicoChecked[mk]} onChange={(e) => setPagoUnicoChecked((prev) => ({ ...prev, [mk]: e.target.checked }))} />
                                   pago único
                                 </label>
-                                <button type="button" className="chip" disabled={ocupado} onClick={() => handleMarcar(row, "cesantias")}>Cesantías</button>
+                                <button type="button" className="chip" disabled={saving} onClick={() => apartarOEsperar(row, "cesantias")}>Cesantías</button>
                                 <button type="button" className={`chip ${otrosPanelOpen[mk] ? "on" : ""}`} onClick={() => setOtrosPanelOpen((prev) => ({ ...prev, [mk]: !prev[mk] }))}>Otros</button>
                               </div>
                               {otrosPanelOpen[mk] && (
@@ -865,7 +904,7 @@ export default function TransactionsView() {
                                   {motivoNuevo[mk] && (
                                     <input className="nmot" autoFocus aria-label="Nombre del motivo nuevo" placeholder="Nombre del motivo nuevo" value={otrosNota[mk] ?? ""} onChange={(e) => setOtrosNota((prev) => ({ ...prev, [mk]: e.target.value }))} />
                                   )}
-                                  <button type="button" className="conf2" disabled={ocupado} onClick={() => handleMarcar(row, "otros")}>{saving ? "Guardando…" : "Confirmar"}</button>
+                                  <button type="button" className="conf2" disabled={saving} onClick={() => apartarOEsperar(row, "otros")}>{saving ? "Guardando…" : "Confirmar"}</button>
                                 </div>
                               )}
                             </div>
